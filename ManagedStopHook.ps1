@@ -182,7 +182,29 @@ if ($LibraryOnly) { return }
 
 try {
   $raw = if (-not [string]::IsNullOrWhiteSpace($InputJson)) { $InputJson } else { [Console]::In.ReadToEnd() }
-  $hookInput = $raw | ConvertFrom-Json
+
+  # 输入验证：必须是合法 JSON，且包含必要字段
+  if ([string]::IsNullOrWhiteSpace($raw)) {
+    Write-HookLog "Hook 输入为空，放行当前回合。" 'WARN'
+    exit 0
+  }
+
+  try {
+    $hookInput = $raw | ConvertFrom-Json
+  } catch {
+    # 记录原始输入前 200 字符以便排查（避免日志爆炸）
+    $rawPreview = if ($raw.Length -gt 200) { $raw.Substring(0, 200) + '...' } else { $raw }
+    Write-HookLog "Hook 输入不是合法 JSON，放行当前回合。原始输入: $rawPreview" 'ERROR'
+    exit 0
+  }
+
+  # 验证必要字段存在
+  $sessionId = if ($null -ne $hookInput.PSObject.Properties['session_id']) { [string]$hookInput.session_id } else { '' }
+  if ([string]::IsNullOrWhiteSpace($sessionId)) {
+    Write-HookLog "Hook 输入缺少 session_id 字段，放行当前回合。" 'ERROR'
+    exit 0
+  }
+
   if ($MarkStart) {
     Invoke-ManagedPromptStart $hookInput | Out-Null
   } else {
@@ -190,6 +212,6 @@ try {
     if ($null -ne $result) { $result | ConvertTo-Json -Compress }
   }
 } catch {
-  Write-HookLog "Hook 失败并放行当前回合：$($_.Exception.Message)" 'ERROR'
+  Write-HookLog "Hook 执行异常并放行当前回合：$($_.Exception.Message)" 'ERROR'
   exit 0
 }

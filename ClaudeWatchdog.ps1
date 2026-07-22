@@ -27,9 +27,41 @@ $HistoryPath = Join-Path $env:USERPROFILE '.claude\history.jsonl'
 $script:ClaudePath = $null
 function Get-ClaudeExecutablePath {
   # claude 自动更新会短暂删除并重写 npm shim；缓存路径失效时重新解析，守护进程不能因此报废。
+  # 三层降级策略：缓存 → Get-Command → where.exe 动态查找 → 常见安装位置。
   if (-not [string]::IsNullOrWhiteSpace($script:ClaudePath) -and (Test-Path -LiteralPath $script:ClaudePath)) { return $script:ClaudePath }
-  $script:ClaudePath = (Get-Command claude -ErrorAction Stop).Source
-  return $script:ClaudePath
+
+  # 第一层：Get-Command（最快，但 npm 更新期间会失败）
+  $cmd = Get-Command claude -ErrorAction SilentlyContinue
+  if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+    $script:ClaudePath = $cmd.Source
+    return $script:ClaudePath
+  }
+
+  # 第二层：where.exe 查找 PATH（npm 更新完成后 PATH 最新，但 Get-Command 可能仍缓存旧路径）
+  $whereOutput = & where.exe claude 2>$null
+  if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($whereOutput)) {
+    $firstPath = ($whereOutput -split "`n")[0].Trim()
+    if (Test-Path -LiteralPath $firstPath) {
+      $script:ClaudePath = $firstPath
+      return $script:ClaudePath
+    }
+  }
+
+  # 第三层：常见安装位置探测（npm 全局安装 + npx cache）
+  $candidatePaths = @(
+    (Join-Path $env:APPDATA 'npm\claude.cmd'),
+    (Join-Path $env:APPDATA 'npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe'),
+    (Join-Path $env:LOCALAPPDATA 'npm-cache\_npx\*\node_modules\.bin\claude.cmd')
+  )
+  foreach ($pattern in $candidatePaths) {
+    $resolved = @(Resolve-Path -Path $pattern -ErrorAction SilentlyContinue)
+    if ($resolved.Count -gt 0 -and (Test-Path -LiteralPath $resolved[0].Path)) {
+      $script:ClaudePath = $resolved[0].Path
+      return $script:ClaudePath
+    }
+  }
+
+  throw "无法找到 claude 可执行文件（已尝试 Get-Command、where.exe、常见安装位置）。请确保 Claude Code 已正确安装。"
 }
 $ManagedStateRoot = Join-Path $ScriptRoot 'managed-state'
 $ManagedPromptPath = Join-Path $ScriptRoot 'managed-system-prompt.txt'
@@ -79,6 +111,12 @@ function Read-WatchState {
     if ($null -eq $session.PSObject.Properties['hookPhase']) { $session | Add-Member -NotePropertyName hookPhase -NotePropertyValue '' }
     if ($null -eq $session.PSObject.Properties['hookIterations']) { $session | Add-Member -NotePropertyName hookIterations -NotePropertyValue 0 }
     if ($null -eq $session.PSObject.Properties['hookReason']) { $session | Add-Member -NotePropertyName hookReason -NotePropertyValue '' }
+    if ($null -eq $session.PSObject.Properties['autoResume']) { $session | Add-Member -NotePropertyName autoResume -NotePropertyValue $false }
+    if ($null -eq $session.PSObject.Properties['lastStatus']) { $session | Add-Member -NotePropertyName lastStatus -NotePropertyValue '' }
+    if ($null -eq $session.PSObject.Properties['lastCommand']) { $session | Add-Member -NotePropertyName lastCommand -NotePropertyValue '' }
+    if ($null -eq $session.PSObject.Properties['lastDecision']) { $session | Add-Member -NotePropertyName lastDecision -NotePropertyValue '' }
+    if ($null -eq $session.PSObject.Properties['absentSince']) { $session | Add-Member -NotePropertyName absentSince -NotePropertyValue $null }
+    if ($null -eq $session.PSObject.Properties['lastSeen']) { $session | Add-Member -NotePropertyName lastSeen -NotePropertyValue '' }
   }
   return $state
 }
