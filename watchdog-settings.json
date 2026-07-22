@@ -1,0 +1,24 @@
+﻿{
+    "hooks":  {
+                  "UserPromptSubmit":  [
+                                           {
+                                               "hooks":  [
+                                                             {
+                                                                 "type":  "command",
+                                                                 "command":  "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\Users\\LKs\\Documents\\Codex\\2026-07-21\\new-chat\\outputs\\Claude-Watchdog\\ManagedStopHook.ps1\" -MarkStart"
+                                                             }
+                                                         ]
+                                           }
+                                       ],
+                  "Stop":  [
+                               {
+                                   "hooks":  [
+                                                 {
+                                                     "type":  "command",
+                                                     "command":  "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\Users\\LKs\\Documents\\Codex\\2026-07-21\\new-chat\\outputs\\Claude-Watchdog\\ManagedStopHook.ps1\""
+                                                 }
+                                             ]
+                               }
+                           ]
+              }
+}

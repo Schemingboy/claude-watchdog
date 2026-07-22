@@ -1,0 +1,195 @@
+[CmdletBinding()]
+param(
+  [switch]$LibraryOnly,
+  [switch]$MarkStart,
+  [string]$InputJson = ''
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ManagedStateRoot = Join-Path $Root 'managed-state'
+$HookLogPath = Join-Path $Root 'watchdog.log'
+
+function Get-ManagedHookDecision {
+  param(
+    [string]$Text,
+    [int]$Iterations,
+    [datetime]$StartedAt,
+    [datetime]$Now = (Get-Date),
+    [int]$MaxIterations = 20,
+    [double]$MaxHours = 2,
+    [int]$EmptyTurns = 0,
+    [bool]$IsApiError = $false,
+    [int]$MaxEmptyTurns = 2
+  )
+
+  $hasOutput = (-not $IsApiError) -and (-not [string]::IsNullOrWhiteSpace($Text))
+  if ($hasOutput -and $Text -match '<watchdog-complete\s*/\s*>') {
+    return [pscustomobject]@{ action='allow'; phase='complete'; reason=''; nextIterations=0; nextEmptyTurns=0 }
+  }
+  if ($hasOutput -and $Text -match '(?s)<watchdog-blocked>(.*?)</watchdog-blocked>') {
+    return [pscustomobject]@{ action='allow'; phase='needs_user'; reason=$Matches[1].Trim(); nextIterations=$Iterations; nextEmptyTurns=0 }
+  }
+
+  # 回合结束却没有任何有效助手输出，通常是接口/渠道故障（对齐用户 SOP：连续报错 2 次即停，不空转重试）。
+  $nextEmptyTurns = if ($hasOutput) { 0 } else { $EmptyTurns + 1 }
+  if ($nextEmptyTurns -ge $MaxEmptyTurns) {
+    return [pscustomobject]@{ action='allow'; phase='needs_user'; reason="连续 $nextEmptyTurns 个回合没有有效助手输出，疑似接口或渠道故障，已暂停自动续行"; nextIterations=$Iterations; nextEmptyTurns=$nextEmptyTurns }
+  }
+
+  $nextIterations = $Iterations + 1
+  if ($nextIterations -ge $MaxIterations) {
+    return [pscustomobject]@{ action='allow'; phase='needs_user'; reason="已达到 $MaxIterations 次连续续行上限"; nextIterations=$nextIterations; nextEmptyTurns=$nextEmptyTurns }
+  }
+  if (($Now - $StartedAt).TotalHours -ge $MaxHours) {
+    return [pscustomobject]@{ action='allow'; phase='needs_user'; reason="已达到 $MaxHours 小时连续运行上限"; nextIterations=$nextIterations; nextEmptyTurns=$nextEmptyTurns }
+  }
+  $reason = if ($nextEmptyTurns -gt 0) {
+    '上一回合没有产生有效输出，可能是临时接口故障。请核对原任务状态，只继续未完成的部分。'
+  } else {
+    '原任务尚未标记完成。先检查文件、测试和日志，只继续未完成部分。'
+  }
+  return [pscustomobject]@{ action='block'; phase='continuing'; reason=$reason; nextIterations=$nextIterations; nextEmptyTurns=$nextEmptyTurns }
+}
+
+function Get-LastAssistantOutcome {
+  param([string]$TranscriptPath)
+  $outcome = [pscustomobject]@{ text=''; isApiError=$false }
+  if (-not (Test-Path -LiteralPath $TranscriptPath)) { return $outcome }
+  $lines = @(Get-Content -LiteralPath $TranscriptPath)
+  $lastHumanIndex = -1
+  for ($index = $lines.Count - 1; $index -ge 0; $index--) {
+    try {
+      $candidate = $lines[$index] | ConvertFrom-Json
+      if ([string]$candidate.message.role -ne 'user') { continue }
+      $hasSourceTool = $null -ne $candidate.PSObject.Properties['sourceToolAssistantUUID'] -and $null -ne $candidate.sourceToolAssistantUUID
+      $hasToolResult = $false
+      foreach ($block in @($candidate.message.content)) {
+        if ($null -ne $block.PSObject.Properties['type'] -and [string]$block.type -eq 'tool_result') { $hasToolResult = $true; break }
+      }
+      if (-not $hasSourceTool -and -not $hasToolResult) { $lastHumanIndex = $index; break }
+    } catch {
+      continue
+    }
+  }
+  if ($lastHumanIndex -lt 0) { return $outcome }
+  for ($index = $lastHumanIndex + 1; $index -lt $lines.Count; $index++) {
+    try {
+      $entry = $lines[$index] | ConvertFrom-Json
+      if ([string]$entry.message.role -ne 'assistant') { continue }
+      $entryIsError = $null -ne $entry.PSObject.Properties['isApiErrorMessage'] -and [bool]$entry.isApiErrorMessage
+      foreach ($block in @($entry.message.content)) {
+        if ([string]$block.type -ne 'text' -or [string]::IsNullOrWhiteSpace([string]$block.text)) { continue }
+        if (-not $entryIsError -and [string]$block.text -match '^\s*API Error:') { $entryIsError = $true }
+        if ($entryIsError) { continue }
+        $outcome.text = [string]$block.text
+        $outcome.isApiError = $false
+      }
+      if ($entryIsError) { $outcome.isApiError = $true }
+    } catch {
+      # Ignore a malformed transcript line; other lines remain usable.
+    }
+  }
+  return $outcome
+}
+
+function Get-ManagedStatePath {
+  param([string]$SessionId)
+  if (-not (Test-Path -LiteralPath $ManagedStateRoot)) { New-Item -Path $ManagedStateRoot -ItemType Directory -Force | Out-Null }
+  return Join-Path $ManagedStateRoot "$SessionId.json"
+}
+
+function Read-ManagedState {
+  param([string]$SessionId)
+  $path = Get-ManagedStatePath $SessionId
+  if (Test-Path -LiteralPath $path) {
+    $state = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+  } else {
+    $state = [pscustomobject]@{ sessionId=$SessionId; managed=$true; iterations=0; emptyTurns=0; startedAt=(Get-Date).ToString('o'); phase='idle'; reason=''; updatedAt=(Get-Date).ToString('o') }
+  }
+  foreach ($property in @(
+    @{Name='iterations';Value=0}, @{Name='emptyTurns';Value=0}, @{Name='startedAt';Value=(Get-Date).ToString('o')},
+    @{Name='phase';Value='idle'}, @{Name='reason';Value=''}, @{Name='updatedAt';Value=(Get-Date).ToString('o')}
+  )) {
+    if ($null -eq $state.PSObject.Properties[$property.Name]) { $state | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value }
+  }
+  return $state
+}
+
+function Write-ManagedState {
+  param($State)
+  $path = Get-ManagedStatePath ([string]$State.sessionId)
+  $temp = "$path.tmp.$PID"
+  $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $temp -Encoding UTF8
+  Move-Item -LiteralPath $temp -Destination $path -Force
+}
+
+function Write-HookLog {
+  param([string]$Message, [string]$Level='INFO')
+  $line = '{0} [{1}] Hook: {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+  Add-Content -LiteralPath $HookLogPath -Value $line -Encoding UTF8
+}
+
+function Invoke-ManagedPromptStart {
+  param($HookInput)
+  # 新用户任务提交即把 phase 翻出 complete/needs_user——否则新任务首回合中途崩溃时，
+  # 残留的 complete 会让 Watchdog 误判「已完成、无需恢复」。
+  $sessionId = [string]$HookInput.session_id
+  if ([string]::IsNullOrWhiteSpace($sessionId)) { throw 'PromptStart input lacks session_id.' }
+  $state = Read-ManagedState $sessionId
+  $state.phase = 'working'
+  $state.reason = ''
+  $state.iterations = 0
+  $state.emptyTurns = 0
+  $state.startedAt = (Get-Date).ToString('o')
+  $state.updatedAt = (Get-Date).ToString('o')
+  Write-ManagedState $state
+  return $null
+}
+
+function Invoke-ManagedStopHook {
+  param($HookInput)
+  $sessionId = [string]$HookInput.session_id
+  $transcriptPath = [string]$HookInput.transcript_path
+  if ([string]::IsNullOrWhiteSpace($sessionId) -or [string]::IsNullOrWhiteSpace($transcriptPath)) { throw 'Stop Hook input lacks session_id or transcript_path.' }
+
+  $state = Read-ManagedState $sessionId
+  if ([string]$state.phase -in @('complete','needs_user','idle')) {
+    $state.iterations = 0
+    $state.emptyTurns = 0
+    $state.startedAt = (Get-Date).ToString('o')
+  }
+  $outcome = Get-LastAssistantOutcome $transcriptPath
+  $decision = Get-ManagedHookDecision -Text ([string]$outcome.text) -Iterations ([int]$state.iterations) -StartedAt ([datetime]::Parse([string]$state.startedAt)) -EmptyTurns ([int]$state.emptyTurns) -IsApiError ([bool]$outcome.isApiError)
+  $state.iterations = [int]$decision.nextIterations
+  $state.emptyTurns = [int]$decision.nextEmptyTurns
+  $state.phase = [string]$decision.phase
+  $state.reason = [string]$decision.reason
+  $state.updatedAt = (Get-Date).ToString('o')
+  Write-ManagedState $state
+
+  if ($decision.action -eq 'block') {
+    Write-HookLog "$sessionId 第 $($state.iterations) 次续行。"
+    return [pscustomobject]@{ decision='block'; reason=$decision.reason; systemMessage="守护续行 $($state.iterations)/20" }
+  }
+  if ($decision.phase -eq 'needs_user') { Write-HookLog "$sessionId 需要用户：$($decision.reason)" 'WARN' }
+  return $null
+}
+
+if ($LibraryOnly) { return }
+
+try {
+  $raw = if (-not [string]::IsNullOrWhiteSpace($InputJson)) { $InputJson } else { [Console]::In.ReadToEnd() }
+  $hookInput = $raw | ConvertFrom-Json
+  if ($MarkStart) {
+    Invoke-ManagedPromptStart $hookInput | Out-Null
+  } else {
+    $result = Invoke-ManagedStopHook $hookInput
+    if ($null -ne $result) { $result | ConvertTo-Json -Compress }
+  }
+} catch {
+  Write-HookLog "Hook 失败并放行当前回合：$($_.Exception.Message)" 'ERROR'
+  exit 0
+}

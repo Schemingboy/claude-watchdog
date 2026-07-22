@@ -1,0 +1,11 @@
+# Runtime state — machine-specific, never commit
+watchdog.log
+watchdog-state.json
+managed-state/
+
+# Test artifacts
+e2e-lab/
+
+# Windows cruft
+Thumbs.db
+desktop.ini

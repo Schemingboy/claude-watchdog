@@ -1,0 +1,49 @@
+﻿=== Claude Watchdog e2e 收尾证据 2026-07-22 09:27:29 ===
+恢复结果: finalPhase=complete
+--- 步骤文件（mtime 证明 step-1 未被重做、2-5 为恢复后创建）:
+proof-1.txt  6B  08:06:30  content=[alive]
+proof-2.txt  13B  08:48:16  content=[alive-round4]
+proof-3.txt  13B  08:59:42  content=[alive-round5]
+step-1.txt  1B  09:10:04  content=[1]
+step-2.txt  1B  09:19:49  content=[2]
+step-3.txt  1B  09:20:58  content=[3]
+step-4.txt  1B  09:22:11  content=[4]
+step-5.txt  1B  09:23:19  content=[5]
+--- 最终 manifest:
+{
+    "sessionId":  "58585400-9c73-461e-af28-6706e857cfa1",
+    "managed":  true,
+    "name":  "e2e-crash-demo",
+    "cwd":  "C:\\Users\\LKs\\Documents\\Codex\\2026-07-21\\new-chat\\outputs\\Claude-Watchdog\\e2e-lab",
+    "phase":  "complete",
+    "reason":  "",
+    "iterations":  0,
+    "startedAt":  "2026-07-22T09:18:15.0695138+08:00",
+    "updatedAt":  "2026-07-22T09:25:10.0549019+08:00",
+    "launcherProcessId":  null,
+    "autoResume":  true,
+    "skipPermissions":  true,
+    "emptyTurns":  0
+}
+
+--- watchdog.log 关键行:
+2026-07-22 08:59:30 [INFO] 已启动受管 Claude e2e-lab，sessionId=fb60e8b5-6140-4066-acd7-54c1a54a6456，工作目录=C:\Users\LKs\Documents\Codex\2026-07-21\new-chat\outputs\Claude-Watchdog\e2e-lab，无人值守（跳过权限确认）。
+2026-07-22 08:59:40 [INFO] 已登记会话 e2e-lab (fb60e8b5-6140-4066-acd7-54c1a54a6456)：受管会话，允许恢复。
+2026-07-22 09:09:32 [INFO] 已启动受管 Claude e2e-crash-demo，sessionId=58585400-9c73-461e-af28-6706e857cfa1，工作目录=C:\Users\LKs\Documents\Codex\2026-07-21\new-chat\outputs\Claude-Watchdog\e2e-lab，无人值守（跳过权限确认）。
+2026-07-22 09:09:44 [INFO] 已登记会话 e2e-crash-demo (58585400-9c73-461e-af28-6706e857cfa1)：受管会话，允许恢复。
+2026-07-22 09:09:44 [INFO] 会话 e2e-crash-demo：等待输入；Claude 状态=unknown；最近命令=。
+2026-07-22 09:10:25 [INFO] 会话 e2e-crash-demo：后台任务仍在运行；Claude 状态=；最近命令=。
+2026-07-22 09:18:11 [WARN] 会话 e2e-crash-demo 已失联，正在可见终端中恢复原 sessionId（第 1 次）。
+2026-07-22 09:18:11 [INFO] 会话 e2e-crash-demo：暂时失联，等待复查；Claude 状态=；最近命令=。
+2026-07-22 09:18:18 [INFO] 会话 e2e-crash-demo：等待输入；Claude 状态=unknown；最近命令=。
+2026-07-22 09:25:16 [INFO] 会话 e2e-crash-demo：已完成；Claude 状态=；最近命令=。
+--- 恢复会话转写中的续行 user 消息（证明续行 prompt 自动提交）:
+FOUND continuation prompt in transcript (line 17)
+transcript size: 107107 bytes
+--- 布局测试: exit=0
+
+PASS: Claude Guard responsive layout renders without clipping.
+killed e2e claude 33960
+killed e2e claude 37472
+killed e2e claude 30264
+cleanup done at 09:27:36；守护器已停止（日常使用从面板启动）
