@@ -13,7 +13,8 @@ param(
   [switch]$SkipPermissions,
   [string]$InitialPrompt = '',
   [switch]$InstallAutoStart,
-  [switch]$RemoveAutoStart
+  [switch]$RemoveAutoStart,
+  [switch]$LibraryOnly
 )
 
 Set-StrictMode -Version Latest
@@ -25,24 +26,37 @@ $StatePath = Join-Path $ScriptRoot 'watchdog-state.json'
 $LogPath = Join-Path $ScriptRoot 'watchdog.log'
 $HistoryPath = Join-Path $env:USERPROFILE '.claude\history.jsonl'
 $script:ClaudePath = $null
+function Reset-ClaudeExecutableCache { $script:ClaudePath = $null }
 function Get-ClaudeExecutablePath {
   # claude 自动更新会短暂删除并重写 npm shim；缓存路径失效时重新解析，守护进程不能因此报废。
-  # 三层降级策略：缓存 → Get-Command → where.exe 动态查找 → 常见安装位置。
+  # 优先 .cmd/.exe：npm 自更新时 .ps1 最先被删且被 PS 5.1 优先选中，2026-07-22 日志四次报废整轮监测。
   if (-not [string]::IsNullOrWhiteSpace($script:ClaudePath) -and (Test-Path -LiteralPath $script:ClaudePath)) { return $script:ClaudePath }
 
-  # 第一层：Get-Command（最快，但 npm 更新期间会失败）
+  # 第一层：Get-Command，但如果拿到 .ps1，改找同目录的 .cmd/.exe（更稳）
   $cmd = Get-Command claude -ErrorAction SilentlyContinue
   if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
-    $script:ClaudePath = $cmd.Source
-    return $script:ClaudePath
+    $preferred = $cmd.Source
+    if ($preferred -match '\.ps1$') {
+      $dir = Split-Path -Parent $preferred
+      foreach ($ext in @('.cmd','.exe','.bat')) {
+        $sibling = Join-Path $dir ("claude$ext")
+        if (Test-Path -LiteralPath $sibling) { $preferred = $sibling; break }
+      }
+    }
+    if (Test-Path -LiteralPath $preferred) {
+      $script:ClaudePath = $preferred
+      return $script:ClaudePath
+    }
   }
 
-  # 第二层：where.exe 查找 PATH（npm 更新完成后 PATH 最新，但 Get-Command 可能仍缓存旧路径）
+  # 第二层：where.exe 查找 PATH（返回多行，挑第一个非 .ps1 的）
   $whereOutput = & where.exe claude 2>$null
   if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($whereOutput)) {
-    $firstPath = ($whereOutput -split "`n")[0].Trim()
-    if (Test-Path -LiteralPath $firstPath) {
-      $script:ClaudePath = $firstPath
+    $paths = @($whereOutput -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $preferred = @($paths | Where-Object { $_ -notmatch '\.ps1$' } | Select-Object -First 1)
+    if ($preferred.Count -eq 0) { $preferred = @($paths | Select-Object -First 1) }
+    if ($preferred.Count -gt 0 -and (Test-Path -LiteralPath $preferred[0])) {
+      $script:ClaudePath = $preferred[0]
       return $script:ClaudePath
     }
   }
@@ -62,6 +76,86 @@ function Get-ClaudeExecutablePath {
   }
 
   throw "无法找到 claude 可执行文件（已尝试 Get-Command、where.exe、常见安装位置）。请确保 Claude Code 已正确安装。"
+}
+
+function ConvertTo-Win32Argument {
+  # 按 CommandLineToArgvW 规则转义单个参数：仅在含空白/引号时加引号，
+  # 引号前的反斜杠翻倍，内嵌引号用 \" 转义。WinPS 5.1 没有 ArgumentList，只能手拼 Arguments 字符串。
+  param([string]$Value)
+  if ($Value -notmatch '[\s"]') { return $Value }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $backslashes = 0
+  foreach ($ch in $Value.ToCharArray()) {
+    if ($ch -eq '\') { $backslashes++; continue }
+    if ($ch -eq '"') {
+      [void]$sb.Append('\' * ($backslashes * 2 + 1)); [void]$sb.Append('"'); $backslashes = 0; continue
+    }
+    if ($backslashes -gt 0) { [void]$sb.Append('\' * $backslashes); $backslashes = 0 }
+    [void]$sb.Append($ch)
+  }
+  [void]$sb.Append('\' * ($backslashes * 2))
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+function Invoke-ClaudeCli {
+  # 用 System.Diagnostics.Process 分离 stdout/stderr：WinPS 5.1 的 2>&1 会把 stderr 包成 ErrorRecord
+  # 塞进 stdout，任何一行 npm/node warning 都会污染 JSON 解析（历史事故：'Invalid JSON primitive: 4642dcc9-...'）。
+  # 失败时清缓存重试一次，兜住 npm 自更新窗口内的 shim 短暂缺失。
+  # 关键约束：WinPS 5.1 跑在 .NET Framework 4.8，ProcessStartInfo 没有 ArgumentList，只有 Arguments 字符串；
+  # 且 UseShellExecute=$false 无法直接跑 .cmd/.bat（非 PE 映像），必须经 cmd.exe /d /s /c 转发。
+  param([string[]]$Arguments, [int]$TimeoutSeconds = 30)
+  $attempt = 0
+  $lastError = $null
+  while ($attempt -lt 2) {
+    $attempt++
+    $proc = $null
+    $claudeExe = Get-ClaudeExecutablePath
+    $argLine = ($Arguments | ForEach-Object { ConvertTo-Win32Argument ([string]$_) }) -join ' '
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    if ($claudeExe -match '\.(cmd|bat)$') {
+      # cmd.exe /s 的规则：剥掉整串最外层的一对引号，中间原样保留，故整条命令再包一层引号。
+      $inner = (ConvertTo-Win32Argument $claudeExe) + ' ' + $argLine
+      $psi.FileName = 'cmd.exe'
+      $psi.Arguments = '/d /s /c "' + $inner + '"'
+    } else {
+      $psi.FileName = $claudeExe
+      $psi.Arguments = $argLine
+    }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+      [void]$proc.Start()
+      $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+      $stderrTask = $proc.StandardError.ReadToEndAsync()
+      if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+        try { $proc.Kill() } catch { }
+        throw "claude $($Arguments -join ' ') 超时（$TimeoutSeconds 秒）"
+      }
+      [void]$stdoutTask.Wait()
+      [void]$stderrTask.Wait()
+      $stdout = $stdoutTask.Result
+      $stderr = $stderrTask.Result
+      $exit = $proc.ExitCode
+      if ($exit -ne 0) { throw "claude $($Arguments -join ' ') 退出码 $exit：$stderr" }
+      return [pscustomobject]@{ stdout=$stdout; stderr=$stderr; exitCode=$exit }
+    } catch {
+      $lastError = $_
+      # 只有第一次失败时清缓存重试；PowerShell CommandNotFoundException + npm shim 内部路径失效都归此类。
+      Reset-ClaudeExecutableCache
+      if ($attempt -ge 2) { throw }
+    } finally {
+      if ($null -ne $proc) { $proc.Dispose() }
+    }
+  }
+  throw $lastError
 }
 $ManagedStateRoot = Join-Path $ScriptRoot 'managed-state'
 $ManagedPromptPath = Join-Path $ScriptRoot 'managed-system-prompt.txt'
@@ -175,10 +269,10 @@ function Ensure-ManagedSettings {
 }
 
 function Get-ClaudeAgents {
-  $claudeExe = Get-ClaudeExecutablePath
-  $output = & $claudeExe agents --json 2>&1
-  if ($LASTEXITCODE -ne 0) { throw "claude agents failed: $($output -join ' ')" }
-  $text = $output -join [Environment]::NewLine
+  # 走 Invoke-ClaudeCli：stdout 与 stderr 严格分离，JSON 只从纯净 stdout 解析，
+  # 且调用失败会清缓存重试一次（兜 npm 自更新窗口）。
+  $result = Invoke-ClaudeCli -Arguments @('agents','--json')
+  $text = [string]$result.stdout
   if ([string]::IsNullOrWhiteSpace($text)) { return }
   $parsed = ConvertFrom-Json -InputObject $text
   foreach ($agent in @($parsed)) { Write-Output $agent }
@@ -634,6 +728,9 @@ function Invoke-WatchCycle {
   Write-WatchState $State
   return $State
 }
+
+# 点源加载（供测试或复用函数库）时提前返回，不触发任何执行分支。
+if ($LibraryOnly) { return }
 
 if ($SelfTest) {
   $cases = @(

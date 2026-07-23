@@ -43,14 +43,30 @@ $StatePath = Join-Path $Root 'watchdog-state.json'
 $LogPath = Join-Path $Root 'watchdog.log'
 
 function Invoke-WatchdogCommand {
-  param([string[]]$Arguments)
+  param(
+    [string[]]$Arguments,
+    [int]$TimeoutSeconds = 60
+  )
   # 参数名（-LaunchManaged 等）不能加引号：加引号后 PowerShell 视为位置参数值，绑定失败且静默。
   $argText = ($Arguments | ForEach-Object {
     if ($_ -match '^-[A-Za-z]') { $_ } else { "'" + $_.Replace("'", "''") + "'" }
   }) -join ' '
   $command = "& '" + $Watchdog.Replace("'", "''") + "' " + $argText
   $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-  $process = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded -WindowStyle Hidden -Wait -PassThru
+  # 不能用 -Wait：-Wait 会调 Win32 WaitForSingleObject 把 UI 线程硬挂起，
+  # 消息泵停摆整个 GUI 卡死。Watchdog 冷启动 + Start-ManagedClaude 常需 2-6 秒，
+  # 期间用户看到窗口毫无响应。改用 -PassThru + DoEvents 轮询：保留同步语义
+  # 拿到 exit code，但等的过程里持续 pump Win32 消息，UI 一直可响应。
+  $process = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded -WindowStyle Hidden -PassThru
+  $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  while (-not $process.HasExited) {
+    [System.Windows.Forms.Application]::DoEvents()
+    if ((Get-Date) -gt $deadline) {
+      try { $process.Kill() } catch { }
+      throw "后台命令等待超时（$TimeoutSeconds 秒未返回），已终止子进程，详见 watchdog.log。"
+    }
+    Start-Sleep -Milliseconds 30
+  }
   if ($process.ExitCode -ne 0) { throw "后台命令执行失败（退出码 $($process.ExitCode)），详见 watchdog.log。" }
 }
 
@@ -229,6 +245,9 @@ $skipPermissionsCheck.ForeColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
 $skipPermissionsCheck.Margin = New-Object System.Windows.Forms.Padding(6, 9, 8, 3)
 
 @($startButton,$skipPermissionsCheck,$startWatchButton,$stopWatchButton,$logButton,$installButton,$removeButton) | ForEach-Object { $buttonPanel.Controls.Add($_) }
+# 并发写 watchdog-state.json 会丢 session，操作期间必须一起禁用所有 action 按钮。
+$script:ActionButtons = @($startButton, $startWatchButton, $stopWatchButton, $logButton, $installButton, $removeButton)
+$script:ActionButtons = @($startButton, $startWatchButton, $stopWatchButton, $logButton, $installButton, $removeButton)
 
 $hint = New-Object System.Windows.Forms.Label
 $hint.Text = '受管 Claude 未完成不停、崩溃自动续跑；勾选无人值守则不再弹权限确认。'
@@ -282,7 +301,10 @@ function Invoke-UiAction {
     [string]$SuccessText,
     [scriptblock]$Action
   )
-  $Button.Enabled = $false
+  # DoEvents 持续 pump 消息意味着等待期间用户能点其他按钮，
+  # 两个 Invoke-WatchdogCommand 并发写 watchdog-state.json 会 last-writer-wins 丢 session。
+  # 必须禁用所有 action 按钮，操作完再统一恢复。
+  foreach ($otherButton in $script:ActionButtons) { $otherButton.Enabled = $false }
   $hint.ForeColor = [System.Drawing.Color]::FromArgb(30, 64, 175)
   $hint.Text = "$WorkingText…"
   [System.Windows.Forms.Application]::DoEvents()
@@ -295,7 +317,7 @@ function Invoke-UiAction {
     $hint.Text = "执行失败 · $(Get-Date -Format 'HH:mm:ss')"
     [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'操作失败','OK','Error') | Out-Null
   } finally {
-    $Button.Enabled = $true
+    foreach ($otherButton in $script:ActionButtons) { $otherButton.Enabled = $true }
   }
 }
 
