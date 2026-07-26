@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
   [switch]$LibraryOnly,
   [switch]$MarkStart,
@@ -118,12 +118,33 @@ function Read-ManagedState {
   return $state
 }
 
+function Move-FileAtomic {
+  # 原子替换 temp→目标：目标已存在时走 [System.IO.File]::Replace（底层单次 ReplaceFile syscall，
+  # 无 Move-Item -Force「先删目标再重命名」的竞态缝隙，消除并发写偶发的
+  # 「Cannot create a file when that file already exists」）。目标不存在时 Replace 会抛，故退回 Move-Item。
+  # 瞬时锁（杀软/索引器/另一进程持句柄）短退避重试；仍失败则回退 Move-Item -Force——绝不比原方案差、不丢数据。
+  param([string]$Temp, [string]$Destination)
+  for ($attempt = 1; $attempt -le 3; $attempt++) {
+    try {
+      if (Test-Path -LiteralPath $Destination) {
+        [System.IO.File]::Replace($Temp, $Destination, $null)
+      } else {
+        Move-Item -LiteralPath $Temp -Destination $Destination -Force
+      }
+      return
+    } catch {
+      Start-Sleep -Milliseconds (40 * $attempt)
+    }
+  }
+  Move-Item -LiteralPath $Temp -Destination $Destination -Force
+}
+
 function Write-ManagedState {
   param($State)
   $path = Get-ManagedStatePath ([string]$State.sessionId)
   $temp = "$path.tmp.$PID"
   $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $temp -Encoding UTF8
-  Move-Item -LiteralPath $temp -Destination $path -Force
+  Move-FileAtomic -Temp $temp -Destination $path
 }
 
 function Write-HookLog {

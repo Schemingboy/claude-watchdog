@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
   [switch]$SelfTest,
   [switch]$CaptureCurrent,
@@ -8,6 +8,10 @@ param(
   [switch]$Stop,
   [switch]$StartHidden,
   [switch]$LaunchManaged,
+  [switch]$AdoptExternal,
+  [switch]$CloseManaged,
+  [switch]$Refresh,
+  [string]$SessionId = '',
   [string]$WorkingDirectory = '',
   [string]$Name = 'managed',
   [switch]$SkipPermissions,
@@ -27,9 +31,30 @@ $LogPath = Join-Path $ScriptRoot 'watchdog.log'
 $HistoryPath = Join-Path $env:USERPROFILE '.claude\history.jsonl'
 $script:ClaudePath = $null
 function Reset-ClaudeExecutableCache { $script:ClaudePath = $null }
+function Resolve-PreferredClaudeBinary {
+  # 把 .cmd/.bat 候选升级为同目录（或 node_modules bin）的真 .exe。
+  # 理由：.cmd shim 只能经 cmd.exe /d /s /c 转发，每次调用都从隐藏父进程派生一个控制台子进程，
+  # 即便 CreateNoWindow=$true 也会偶发闪窗（周期性无头 CMD 的根因）。真 PE 二进制 claude.exe
+  # 可被 Process.Start 直接执行、CreateNoWindow 生效、不派生 cmd 控制台。
+  # 仍避开 .ps1（npm 自更新时最先被删且被 PS 5.1 优先选中）——本升级只在 .cmd/.bat↔.exe 之间做。
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
+  if ($Path -notmatch '\.(cmd|bat)$') { return $Path }
+  $dir = Split-Path -Parent $Path
+  $candidates = @(
+    (Join-Path $dir 'claude.exe'),
+    (Join-Path $dir 'node_modules\@anthropic-ai\claude-code\bin\claude.exe')
+  )
+  foreach ($exe in $candidates) {
+    if (Test-Path -LiteralPath $exe) { return $exe }
+  }
+  return $Path
+}
+
 function Get-ClaudeExecutablePath {
   # claude 自动更新会短暂删除并重写 npm shim；缓存路径失效时重新解析，守护进程不能因此报废。
-  # 优先 .cmd/.exe：npm 自更新时 .ps1 最先被删且被 PS 5.1 优先选中，2026-07-22 日志四次报废整轮监测。
+  # 优先真 .exe > .cmd/.bat > 兜底：.exe 直接 Process.Start（不派生 cmd 控制台，无周期闪窗），
+  # 且 .exe 比 .cmd 更不易在 npm 自更新窗口内被删。一律避开 .ps1（更新时最先被删且被 PS 5.1 优先选中）。
   if (-not [string]::IsNullOrWhiteSpace($script:ClaudePath) -and (Test-Path -LiteralPath $script:ClaudePath)) { return $script:ClaudePath }
 
   # 第一层：Get-Command，但如果拿到 .ps1，改找同目录的 .cmd/.exe（更稳）
@@ -38,39 +63,46 @@ function Get-ClaudeExecutablePath {
     $preferred = $cmd.Source
     if ($preferred -match '\.ps1$') {
       $dir = Split-Path -Parent $preferred
-      foreach ($ext in @('.cmd','.exe','.bat')) {
+      foreach ($ext in @('.exe','.cmd','.bat')) {
         $sibling = Join-Path $dir ("claude$ext")
         if (Test-Path -LiteralPath $sibling) { $preferred = $sibling; break }
       }
     }
+    $preferred = Resolve-PreferredClaudeBinary $preferred
     if (Test-Path -LiteralPath $preferred) {
       $script:ClaudePath = $preferred
       return $script:ClaudePath
     }
   }
 
-  # 第二层：where.exe 查找 PATH（返回多行，挑第一个非 .ps1 的）
+  # 第二层：where.exe 查找 PATH（返回多行，挑第一个非 .ps1 的，再升级到 .exe）
   $whereOutput = & where.exe claude 2>$null
   if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($whereOutput)) {
     $paths = @($whereOutput -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $preferred = @($paths | Where-Object { $_ -notmatch '\.ps1$' } | Select-Object -First 1)
+    # 优先 PATH 里直接摆着的 .exe；否则取第一个非 .ps1 的候选再尝试升级到 .exe。
+    $preferred = @($paths | Where-Object { $_ -match '\.exe$' } | Select-Object -First 1)
+    if ($preferred.Count -eq 0) { $preferred = @($paths | Where-Object { $_ -notmatch '\.ps1$' } | Select-Object -First 1) }
     if ($preferred.Count -eq 0) { $preferred = @($paths | Select-Object -First 1) }
-    if ($preferred.Count -gt 0 -and (Test-Path -LiteralPath $preferred[0])) {
-      $script:ClaudePath = $preferred[0]
-      return $script:ClaudePath
+    if ($preferred.Count -gt 0) {
+      $upgraded = Resolve-PreferredClaudeBinary $preferred[0]
+      if (Test-Path -LiteralPath $upgraded) {
+        $script:ClaudePath = $upgraded
+        return $script:ClaudePath
+      }
     }
   }
 
-  # 第三层：常见安装位置探测（npm 全局安装 + npx cache）
+  # 第三层：常见安装位置探测（.exe 优先于 .cmd；npm 全局安装 + npx cache）
   $candidatePaths = @(
-    (Join-Path $env:APPDATA 'npm\claude.cmd'),
     (Join-Path $env:APPDATA 'npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe'),
+    (Join-Path $env:APPDATA 'npm\claude.cmd'),
+    (Join-Path $env:LOCALAPPDATA 'npm-cache\_npx\*\node_modules\@anthropic-ai\claude-code\bin\claude.exe'),
     (Join-Path $env:LOCALAPPDATA 'npm-cache\_npx\*\node_modules\.bin\claude.cmd')
   )
   foreach ($pattern in $candidatePaths) {
     $resolved = @(Resolve-Path -Path $pattern -ErrorAction SilentlyContinue)
     if ($resolved.Count -gt 0 -and (Test-Path -LiteralPath $resolved[0].Path)) {
-      $script:ClaudePath = $resolved[0].Path
+      $script:ClaudePath = (Resolve-PreferredClaudeBinary $resolved[0].Path)
       return $script:ClaudePath
     }
   }
@@ -162,7 +194,14 @@ $ManagedPromptPath = Join-Path $ScriptRoot 'managed-system-prompt.txt'
 $ManagedHookPath = Join-Path $ScriptRoot 'ManagedStopHook.ps1'
 $ManagedSettingsPath = Join-Path $ScriptRoot 'watchdog-settings.json'
 $AutoStartTaskName = 'Claude Guard Watchdog'
-$ManagedResumePrompt = '守护器检测到原 Claude 进程意外退出，已按原会话恢复。请核对最初的任务目标和当前实际进度（检查文件、命令输出、测试或日志），只继续未完成的部分，不要重复已完成的步骤。如果任务其实已经完成，验证后按守护协议输出完成标记；如果必须由用户处理才能继续，按协议输出阻塞标记。'
+$ManagedResumePrompt = '守护器检测到原 Claude 进程意外退出，已按原会话恢复。请核对最初的任务目标和当前实际进度，只继续未完成的部分，不要重复已完成的步骤。
+
+【重要·状态判断】本次恢复装回的上下文里可能混有上一会话的历史工具结果（旧的文件列表、命令输出、磁盘快照），它们可能早已过时。任何关于「任务做到哪一步、某文件是否已写、某步骤是否已完成」的判断，都必须以你现在这一回合重新执行的核验为准：重新读文件、重新跑命令、重新看测试与日志，不要相信上下文里遗留的历史工具结果。
+
+【完成与阻塞标记·必须一字不差】核验后，如果整个任务确已完成，把这一行放在你回复的最后一行（不要提前输出）：
+<watchdog-complete/>
+如果必须由用户处理才能继续（登录、授权、验证码、需要用户做选择、额度耗尽、持续渠道错误、缺必要输入等），在最后一行输出（把「简短原因」换成实际原因）：
+<watchdog-blocked>简短原因</watchdog-blocked>'
 
 function Write-WatchLog {
   param([string]$Message, [string]$Level = 'INFO')
@@ -211,15 +250,38 @@ function Read-WatchState {
     if ($null -eq $session.PSObject.Properties['lastDecision']) { $session | Add-Member -NotePropertyName lastDecision -NotePropertyValue '' }
     if ($null -eq $session.PSObject.Properties['absentSince']) { $session | Add-Member -NotePropertyName absentSince -NotePropertyValue $null }
     if ($null -eq $session.PSObject.Properties['lastSeen']) { $session | Add-Member -NotePropertyName lastSeen -NotePropertyValue '' }
+    if ($null -eq $session.PSObject.Properties['stallNotifiedAt']) { $session | Add-Member -NotePropertyName stallNotifiedAt -NotePropertyValue $null }
+    if ($null -eq $session.PSObject.Properties['stallSeconds']) { $session | Add-Member -NotePropertyName stallSeconds -NotePropertyValue 0 }
   }
   return $state
+}
+
+function Move-FileAtomic {
+  # 原子替换 temp→目标：目标已存在时走 [System.IO.File]::Replace（底层单次 ReplaceFile syscall，
+  # 无 Move-Item -Force「先删目标再重命名」的竞态缝隙，消除并发写偶发的
+  # 「Cannot create a file when that file already exists」）。目标不存在时 Replace 会抛，故退回 Move-Item。
+  # 瞬时锁（杀软/索引器/另一进程持句柄）短退避重试；仍失败则回退 Move-Item -Force——绝不比原方案差、不丢数据。
+  param([string]$Temp, [string]$Destination)
+  for ($attempt = 1; $attempt -le 3; $attempt++) {
+    try {
+      if (Test-Path -LiteralPath $Destination) {
+        [System.IO.File]::Replace($Temp, $Destination, $null)
+      } else {
+        Move-Item -LiteralPath $Temp -Destination $Destination -Force
+      }
+      return
+    } catch {
+      Start-Sleep -Milliseconds (40 * $attempt)
+    }
+  }
+  Move-Item -LiteralPath $Temp -Destination $Destination -Force
 }
 
 function Write-WatchState {
   param($State)
   $tempPath = "$StatePath.tmp.$PID"
   $State | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $tempPath -Encoding UTF8
-  Move-Item -LiteralPath $tempPath -Destination $StatePath -Force
+  Move-FileAtomic -Temp $tempPath -Destination $StatePath
 }
 
 function Get-ManagedStatePath {
@@ -240,7 +302,7 @@ function Write-ManagedManifest {
   $path = Get-ManagedStatePath ([string]$Manifest.sessionId)
   $temp = "$path.tmp.$PID"
   $Manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temp -Encoding UTF8
-  Move-Item -LiteralPath $temp -Destination $path -Force
+  Move-FileAtomic -Temp $temp -Destination $path
   return $path
 }
 
@@ -264,7 +326,7 @@ function Ensure-ManagedSettings {
   }
   $temp = "$ManagedSettingsPath.tmp.$PID"
   $settings | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temp -Encoding UTF8
-  Move-Item -LiteralPath $temp -Destination $ManagedSettingsPath -Force
+  Move-FileAtomic -Temp $temp -Destination $ManagedSettingsPath
   return $ManagedSettingsPath
 }
 
@@ -345,6 +407,21 @@ function Get-WatcherProcess {
   return $process
 }
 
+function Test-TranscriptExists {
+  # 判断一个 sessionId 是否已有转写落盘——这是 `--resume` 能成功的唯一前提。
+  # 先信缓存路径（省掉全盘递归扫描），缓存为空或文件已不在才回退扫 .claude\projects。
+  param(
+    [string]$SessionId,
+    [string]$CachedPath = '',
+    [string]$ProjectsRoot = (Join-Path $env:USERPROFILE '.claude\projects')
+  )
+  if ([string]::IsNullOrWhiteSpace($SessionId)) { return $false }
+  if (-not [string]::IsNullOrWhiteSpace($CachedPath) -and (Test-Path -LiteralPath $CachedPath)) { return $true }
+  if (-not (Test-Path -LiteralPath $ProjectsRoot)) { return $false }
+  $found = Get-ChildItem -LiteralPath $ProjectsRoot -Recurse -File -Filter "$SessionId.jsonl" -ErrorAction SilentlyContinue | Select-Object -First 1
+  return ($null -ne $found)
+}
+
 function Get-WatchDecision {
   param(
     [bool]$IsLive = $false,
@@ -356,7 +433,8 @@ function Get-WatchDecision {
     [int]$Attempts = 0,
     [int]$MaxAttempts = 3,
     [double]$NoProgressSeconds = 0,
-    [double]$StallSeconds = 1200
+    [double]$StallSeconds = 1200,
+    [bool]$HasTranscript = $true
   )
 
   if ($IsLive) {
@@ -368,8 +446,16 @@ function Get-WatchDecision {
   # 孤儿子进程（claude 的常驻 shell host、未结束的后台命令）只在礼让窗口内推迟恢复；
   # 超过 240 秒仍不放行会让一个卡死的子进程永久压制恢复，守护目标反而落空。
   if ($HasChild -and $AbsentSeconds -lt 240) { return 'BackgroundWork' }
+  # /loop 的生命周期由其自身定时调度（ScheduleWakeup）管理，不是普通任务。进程退出后按普通崩溃
+  # 恢复会重跑已完成的 loop（ISSUES #1）。故 loop 会话进程退出即不恢复——等孤儿礼让判完再拦，
+  # 保证 loop 的后台命令仍享 240s 礼让。
+  if ($HasLoop) { return 'LoopEnded' }
   if (-not $AutoResume) { return 'NeedsUser' }
+  # `--resume` 的前提是转写已落盘。从未跑过任何回合的会话（纯交互启动、用户还没发第一条消息就崩）
+  # 没有转写文件，恢复窗口会立即 exit 1 报 No conversation found，三次尝试全部注定失败（ISSUES #6）。
+  # 放在 Grace 之后：给刚启动的会话留够写转写的时间，别把正常启动窗口误判成不可恢复。
   if ($AbsentSeconds -lt 90) { return 'Grace' }
+  if (-not $HasTranscript) { return 'NeedsUser' }
   if ($Attempts -ge $MaxAttempts) { return 'NeedsUser' }
   return 'Resume'
 }
@@ -431,6 +517,8 @@ function Add-CurrentSessions {
       lastStatus = $agentStatus
       lastCommand = ''
       lastDecision = ''
+      stallNotifiedAt = $null
+      stallSeconds = 0
     }
     $scope = if ($isManaged) { '受管会话，允许恢复' } elseif ($isPaused) { '已暂停，不自动恢复' } else { '外部会话，仅观察' }
     if (-not $Quiet) { Write-WatchLog "已登记会话 $agentName ($sessionId)：$scope。" }
@@ -443,6 +531,31 @@ function Remove-ClosedExternalSessions {
   $State.sessions = @($State.sessions | Where-Object {
     [bool]$_.managed -or $LiveSessionIds.ContainsKey([string]$_.sessionId)
   })
+  return $State
+}
+
+function Remove-DeadManagedSessions {
+  # 受管死会话（进程已退出、已进终态）永不过期会在面板堆成幽灵行。
+  # 只在满足全部条件时从 state 剔除，避免误删「正在恢复中、暂时不在 agents 列表」的会话：
+  #   1) 不在本轮 agents 活会话里（进程确已退出）；
+  #   2) lastDecision 是终态 Complete / NeedsUser / LoopEnded（Grace/Resume/BackgroundWork 是恢复途中，保留）；
+  #   3) absentSince 距今超过 DeadRetentionSeconds（默认 300s，覆盖 240s 孤儿礼让 + 冗余）。
+  # 只剔除 state 数组，保留 managed-state/<sessionId>.json manifest（用户日后仍可手动 --resume）。
+  param($State, [hashtable]$LiveSessionIds, [datetime]$Now = (Get-Date), [int]$DeadRetentionSeconds = 300)
+  $terminalDecisions = @{ 'Complete' = $true; 'NeedsUser' = $true; 'LoopEnded' = $true }
+  $kept = @()
+  foreach ($session in @($State.sessions)) {
+    if (-not [bool]$session.managed) { $kept += $session; continue }
+    if ($LiveSessionIds.ContainsKey([string]$session.sessionId)) { $kept += $session; continue }
+    if (-not $terminalDecisions.ContainsKey([string]$session.lastDecision)) { $kept += $session; continue }
+    $absentSince = Get-OptionalProperty $session 'absentSince' $null
+    if ([string]::IsNullOrWhiteSpace([string]$absentSince)) { $kept += $session; continue }
+    $absentSeconds = ($Now - [datetime]::Parse([string]$absentSince)).TotalSeconds
+    if ($absentSeconds -lt $DeadRetentionSeconds) { $kept += $session; continue }
+    # 必须带 sessionId：多个会话常常同名（默认都以用户名开头）时只打 name 无法分辨删了哪个，排查时对不上账（ISSUES #6 ③）。
+    Write-WatchLog "已移除终态受管会话 $($session.name)（$($session.sessionId)，$($session.lastDecision)，进程已退出）。"
+  }
+  $State.sessions = @($kept)
   return $State
 }
 
@@ -470,9 +583,22 @@ function Get-ManagedChildCommand {
   $permissionArg = if ($SkipPermissions) { ' --dangerously-skip-permissions' } else { '' }
   $sharedArgs = "--settings $settingsLiteral --append-system-prompt `$managedPrompt --name $nameLiteral$permissionArg"
 
+  # 标题嵌入 sessionId 短码：面板双击时按 [短码] 精确匹配到这一个终端窗口。
+  # 多个受管会话标题都是「Claude 守护会话」无法区分，短码是唯一稳定锚点。
+  $shortId = if ($SessionId.Length -ge 8) { $SessionId.Substring(0, 8) } else { $SessionId }
+  $titleLiteral = ConvertTo-SingleQuotedLiteral ("Claude 守护会话 [$shortId]")
   $lines = @(
-    "`$Host.UI.RawUI.WindowTitle='Claude 守护会话'",
+    "`$Host.UI.RawUI.WindowTitle=$titleLiteral",
     "`$env:CLAUDE_WATCHDOG_MANAGED='1'",
+    # claude 运行时会持续改写终端标题（实测变成 "claude"/"⠂ Claude Code"），[短码] 标题活不过
+    # claude 启动，面板「聚焦窗口」永远匹配不到。禁掉标题改写，让宿主设置的 [短码] 持久。
+    "`$env:CLAUDE_CODE_DISABLE_TERMINAL_TITLE='1'",
+    # harness 默认只容忍 Stop Hook 连续 block 9 次，之后强行结束回合（"A hook blocked the turn
+    # from ending 9 consecutive times — overriding"）。本 Hook 自己的预算是 20 次/2h，两者不一致时
+    # 真正生效的是 9——续行到第 9 次就被外部掐断，Hook 计数却不归零，靠 UserPromptSubmit 才重置。
+    # 实测（2026-07-25，H:/temp/cap-lab）：设此变量为 15 时钩子被调用 16 次，天花板确实随之抬高。
+    # 取 25 是给 Hook 的 20 次预算留余量，让「几时停」由 Hook 的 20 次/2h/空回合三道闸决定。
+    "`$env:CLAUDE_CODE_STOP_HOOK_BLOCK_CAP='25'",
     "Set-Location -LiteralPath $cwdLiteral",
     "`$managedPrompt = Get-Content -Raw -LiteralPath $promptPathLiteral"
   )
@@ -484,13 +610,19 @@ function Get-ManagedChildCommand {
     $phaseAFlag = if ($IsResume) { "--resume $sessionLiteral" } else { "--session-id $sessionLiteral" }
     $lines += "Write-Host '守护任务执行中（无头阶段），完成后进入交互模式...' -ForegroundColor Cyan"
     $lines += "& $claudeLiteral -p $phaseAFlag $sharedArgs $promptLiteral"
+    # 无头阶段非零退出（被 Stop-SessionProcess 杀掉、claude 崩溃）绝不能掉进交互 --resume——
+    # 那会把刚被关闭的会话原地复活成一个无人守护的僵尸窗口。非零=会话已终止，窗口自清。
+    $lines += "if (`$LASTEXITCODE -ne 0) { exit 0 }"
     $lines += "& $claudeLiteral --resume $sessionLiteral $sharedArgs"
   } elseif ($IsResume) {
     $lines += "& $claudeLiteral --resume $sessionLiteral $sharedArgs"
   } else {
     $lines += "& $claudeLiteral --session-id $sessionLiteral $sharedArgs"
   }
-  $lines += "exit `$LASTEXITCODE"
+  # exit 0（而非透传 $LASTEXITCODE）：被杀/崩溃的 claude 退出码非零，Windows Terminal 窗格
+  # closeOnExit=graceful 只在 0 时自关——透传会留一地死窗格。崩溃恢复由 watchdog 另开新窗完成，
+  # 死窗格只有噪音价值；conhost 窗口则不受退出码影响，怎样都关。
+  $lines += "exit 0"
   return $lines -join "`n"
 }
 
@@ -546,14 +678,15 @@ function Start-HiddenWatcher {
   $childCommand = "& $scriptLiteral -Watch"
   $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childCommand))
   $process = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded -WindowStyle Hidden -PassThru
-  for ($attempt = 0; $attempt -lt 20; $attempt++) {
+  # 40×250ms=10 秒：慢机/杀软扫描下 powershell 冷启动+首轮状态落盘可能超过 5 秒，放宽等待窗口。
+  for ($attempt = 0; $attempt -lt 40; $attempt++) {
     Start-Sleep -Milliseconds 250
     $startedState = Read-WatchState
     if ([int]$startedState.watcherPid -eq [int]$process.Id -and $null -ne (Get-WatcherProcess $startedState.watcherPid $startedState.watcherStartTime)) {
       return [pscustomobject]@{ started=$true; pid=[int]$process.Id }
     }
   }
-  throw '后台 Watchdog 启动后未在 5 秒内登记。'
+  throw '后台 Watchdog 启动后未在 10 秒内登记。'
 }
 
 function Get-AutoStartAction {
@@ -583,6 +716,154 @@ function Start-ResumeSession {
   return Start-ManagedConsole -ChildCommand $childCommand
 }
 
+function Test-CanAdopt {
+  # 纳管守卫：只有「外部会话」（managed=$false）且有正整数 pid 才可纳管。
+  # 受管会话已在守护下、纳管无意义；无 pid 意味着进程信息缺失，无法关旧窗口。
+  param($Session)
+  if ($null -eq $Session) { return $false }
+  if ([bool]$Session.managed) { return $false }
+  if ([int](Get-OptionalProperty $Session 'pid' 0) -le 0) { return $false }
+  return $true
+}
+
+function Test-CanClose {
+  # 关闭守卫：只对「受管会话」（managed=$true）提供「关闭窗口」。
+  # 外部窗口不归守护器管，不代用户关；关外部窗口应由用户自己在其终端操作。
+  param($Session)
+  if ($null -eq $Session) { return $false }
+  return [bool]$Session.managed
+}
+
+function Get-SessionKillPlan {
+  # 纯函数：给定会话的 claude 进程 pid 与进程快照，算出「结束这个会话」该杀的 pid 集合。
+  # 第一性原理：要终止的是「会话」（claude 进程树），不是「窗口」。旧实现按窗口标题匹配再
+  # Stop-Process，在 Win11 默认 Windows Terminal 下是灾难：WT 单进程承载用户所有终端窗口，
+  # 按标题杀中的是 WT 本体＝团灭全部终端（2026-07-26 实测）；且 claude 运行时持续改写标题，
+  # [短码] 早已不在，匹配本身也不成立。杀掉 claude 树后，宿主 powershell 从 & 调用返回、
+  # 走到 exit 0，窗口（含 WT 窗格）自行干净关闭，无需碰任何宿主进程。
+  # 守卫：state 里的 pid 可能已被系统回收复用，根 pid 的进程名必须像 claude（真 .exe 或
+  # node shim）才列入；子孙树里绝不包含 WindowsTerminal / explorer（终端宿主不属于会话）。
+  param([int]$ClaudePid, [object[]]$Processes)
+  if ($ClaudePid -le 0) { return @() }
+  $root = @($Processes | Where-Object { [int]$_.ProcessId -eq $ClaudePid } | Select-Object -First 1)
+  if ($root.Count -eq 0) { return @() }
+  if ([string]$root[0].Name -notmatch '^(claude|node)(\.exe)?$') { return @() }
+  $plan = [System.Collections.Generic.List[int]]::new()
+  $queue = [System.Collections.Generic.Queue[int]]::new()
+  $visited = @{}
+  $queue.Enqueue($ClaudePid)
+  while ($queue.Count -gt 0) {
+    $current = $queue.Dequeue()
+    if ($visited.ContainsKey([string]$current)) { continue }
+    $visited[[string]$current] = $true
+    [void]$plan.Add($current)
+    foreach ($child in @($Processes | Where-Object { [int]$_.ParentProcessId -eq $current })) {
+      if ([string]$child.Name -match '^(WindowsTerminal|explorer)(\.exe)?$') { continue }
+      $queue.Enqueue([int]$child.ProcessId)
+    }
+  }
+  return @($plan)
+}
+
+function Stop-SessionProcess {
+  # 结束一条会话：按 pid 链杀 claude 进程树（该杀哪些由 Get-SessionKillPlan 决定），等根进程退出。
+  # 非 GUI 线程，可安全轮询等待退出（GUI 线程才禁 WaitForSingleObject 类阻塞）。
+  param([int]$ClaudePid, [int]$TimeoutSeconds = 5)
+  $plan = @(Get-SessionKillPlan -ClaudePid $ClaudePid -Processes @(Get-ProcessSnapshot))
+  if ($plan.Count -eq 0) { return $false }
+  foreach ($targetPid in $plan) {
+    try { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue } catch { }
+  }
+  $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  while ((Get-Date) -lt $deadline) {
+    if ($null -eq (Get-Process -Id $ClaudePid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 100
+  }
+  return $true
+}
+
+function Invoke-AdoptExternal {
+  # 重启式纳管：外部会话无法原地补挂 Stop Hook，只能用同一 sessionId 带受管 harness 重启。
+  # 关旧窗口 → 写受管 manifest → --resume 拉起受管新窗口。
+  param([string]$SessionId, [bool]$SkipPermissions = $false)
+  if ([string]::IsNullOrWhiteSpace($SessionId)) { throw '缺少 -SessionId。' }
+  $state = Read-WatchState
+  $session = @($state.sessions | Where-Object { [string]$_.sessionId -eq $SessionId } | Select-Object -First 1)
+  if ($session.Count -eq 0) { throw "未在登记会话中找到 sessionId=$SessionId。" }
+  $session = $session[0]
+  if (-not (Test-CanAdopt $session)) { throw "会话 $($session.name) 不是可纳管的外部会话（已受管或缺进程信息）。" }
+  $cwd = [string]$session.cwd
+  if ([string]::IsNullOrWhiteSpace($cwd) -or -not (Test-Path -LiteralPath $cwd -PathType Container)) { throw "会话工作目录不存在：$cwd" }
+  $name = [string]$session.name
+  # 先写受管 manifest：下一轮扫描据此把它认成受管会话。
+  $manifest = [pscustomobject]@{
+    sessionId = $SessionId
+    managed = $true
+    name = $name
+    cwd = $cwd
+    phase = 'idle'
+    reason = ''
+    iterations = 0
+    startedAt = (Get-Date).ToString('o')
+    updatedAt = (Get-Date).ToString('o')
+    launcherProcessId = $null
+    autoResume = $true
+    skipPermissions = $SkipPermissions
+  }
+  Write-ManagedManifest $manifest | Out-Null
+  # 关旧会话：同 sessionId 不能双开。按 pid 链杀 claude 进程树（不碰终端宿主）；
+  # 找不到活进程（可能刚退出）则提示，不猜、不误杀。
+  $closed = Stop-SessionProcess -ClaudePid ([int](Get-OptionalProperty $session 'pid' 0))
+  Start-Sleep -Milliseconds 300
+  Start-HiddenWatcher | Out-Null
+  # 交互 --resume 拉起受管窗口（不带续行 prompt，纳管即接管、不强逼续跑一个可能已完成的任务）。
+  $childCommand = Get-ManagedChildCommand -Cwd $cwd -SessionId $SessionId -SettingsPath (Ensure-ManagedSettings) -DisplayName $name -SkipPermissions $SkipPermissions -Prompt '' -IsResume $true
+  Start-ManagedConsole -ChildCommand $childCommand | Out-Null
+  $closedNote = if ($closed) { '已结束原会话进程' } else { '未找到原会话进程（可能已退出），如仍有旧窗口请手动关闭以免同会话双开' }
+  Write-WatchLog "已纳管外部会话 $name（$SessionId）：$closedNote，已用 --resume 拉起受管窗口。"
+  return [pscustomobject]@{ sessionId=$SessionId; name=$name; closedOldWindow=$closed }
+}
+
+function Invoke-CloseManaged {
+  # 关闭受管窗口：先把 manifest 置 managed=$false（转 paused，守护不再复活），再终止其宿主进程。
+  # 顺序关键——先停守护再关窗，否则 90 秒后守护判失联又把它拉起来（白关）。
+  param([string]$SessionId)
+  if ([string]::IsNullOrWhiteSpace($SessionId)) { throw '缺少 -SessionId。' }
+  $state = Read-WatchState
+  $session = @($state.sessions | Where-Object { [string]$_.sessionId -eq $SessionId } | Select-Object -First 1)
+  if ($session.Count -eq 0) { throw "未在登记会话中找到 sessionId=$SessionId。" }
+  $session = $session[0]
+  if (-not (Test-CanClose $session)) { throw "会话 $($session.name) 不是受管会话，不代为关闭外部窗口。" }
+  $manifest = Read-ManagedManifest $SessionId
+  if ($null -ne $manifest) {
+    $manifest.managed = $false
+    if ($null -ne $manifest.PSObject.Properties['autoResume']) { $manifest.autoResume = $false }
+    $manifest.reason = '用户关闭窗口'
+    $manifest.updatedAt = (Get-Date).ToString('o')
+    Write-ManagedManifest $manifest | Out-Null
+  }
+  $closed = Stop-SessionProcess -ClaudePid ([int](Get-OptionalProperty $session 'pid' 0))
+  $note = if ($closed) { '会话进程已结束，窗口随之关闭' } else { '未找到对应会话进程（可能已退出）' }
+  Write-WatchLog "已关闭受管会话 $($session.name)（$SessionId）：已停止其守护，$note。"
+  return [pscustomobject]@{ sessionId=$SessionId; name=[string]$session.name; closedWindow=$closed }
+}
+
+function Invoke-RefreshSessions {
+  # 主动重扫当前打开的所有 claude 窗口：抓 agents → 登记新会话 → 剔除已关外部会话 → 落盘。
+  # 只做只读重扫，不碰 decision/resume（那是守护循环的职责，避免与之抢恢复）。
+  $state = Read-WatchState
+  $agents = @(Get-ClaudeAgents)
+  $state = Add-CurrentSessions -State $state -Agents $agents -Quiet
+  $agentMap = @{}
+  foreach ($agent in $agents) {
+    $sid = [string](Get-OptionalProperty $agent 'sessionId' '')
+    if (-not [string]::IsNullOrWhiteSpace($sid)) { $agentMap[$sid] = $agent }
+  }
+  $state = Remove-ClosedExternalSessions -State $state -LiveSessionIds $agentMap
+  Write-WatchState $state
+  return [pscustomobject]@{ sessionCount=@($state.sessions).Count }
+}
+
 function Get-StateLabel {
   param([string]$Decision)
   $labels = @{
@@ -595,6 +876,7 @@ function Get-StateLabel {
     NeedsUser = '需要用户处理'
     SuspectedStuck = '疑似卡住'
     Complete = '已完成'
+    LoopEnded = '循环已结束（不恢复）'
   }
   if ($labels.ContainsKey($Decision)) { return $labels[$Decision] }
   return $Decision
@@ -606,6 +888,32 @@ function Resolve-ManagedDecision {
   if ($HookPhase -eq 'needs_user') { return 'NeedsUser' }
   if ($HookPhase -eq 'continuing' -and $Decision -eq 'Waiting') { return 'Working' }
   return $Decision
+}
+
+function Test-ShouldNotifyStall {
+  # 卡住告警的去重闸门：SuspectedStuck 每 5 秒轮询都会重新判真，若无闸门会每轮刷一条日志/通知。
+  # 首次立即告警，之后每 RepeatSeconds（默认 600s）复提一次——既不刷屏，又不会「提一次就再也不提」。
+  # 纯函数，供 -SelfTest 断言（原 SuspectedStuck 完全无动作、无法测，是这次修复的核心缺陷）。
+  param([string]$LastNotifiedAt, [datetime]$Now = (Get-Date), [int]$RepeatSeconds = 600)
+  if ([string]::IsNullOrWhiteSpace($LastNotifiedAt)) { return $true }
+  try { $last = [datetime]::Parse($LastNotifiedAt) } catch { return $true }
+  return ($Now - $last).TotalSeconds -ge $RepeatSeconds
+}
+
+function Send-StallNotification {
+  # 卡住只告警，不干预：自动杀掉/重启一个「活着但卡住」的会话会丢失整个上下文，
+  # 代价高于继续等待，且卡住原因（权限弹窗、网络挂起）多数需要人看一眼才能定。
+  # 桌面通知用 BurntToast/msg 都可能不存在，故一律 try 包裹——通知失败绝不能让守护循环崩。
+  param([string]$Name, [string]$SessionId, [int]$StalledSeconds, [string]$Cwd = '')
+  $minutes = [math]::Round($StalledSeconds / 60.0, 1)
+  Write-WatchLog "会话 $Name 疑似卡住：转写文件已 $minutes 分钟无更新，但进程仍在运行且状态 busy。常见原因是命令等待人工确认（权限弹窗）或网络请求挂起，请切到该窗口查看。" 'WARN'
+  try {
+    $short = if ($SessionId.Length -ge 8) { $SessionId.Substring(0, 8) } else { $SessionId }
+    $text = "Claude 守护器：会话 $Name [$short] 疑似卡住 $minutes 分钟，请查看窗口。"
+    Start-Process -FilePath 'msg.exe' -ArgumentList '*', '/TIME:60', $text -WindowStyle Hidden -ErrorAction Stop | Out-Null
+  } catch {
+    # 桌面弹窗不可用（msg.exe 缺失或家庭版限制）时静默降级：watchdog.log 里的 WARN 已是可靠记录。
+  }
 }
 
 function Invoke-WatchCycle {
@@ -664,6 +972,7 @@ function Invoke-WatchCycle {
     $absentSeconds = 0
     $noProgressSeconds = 0
     $claudeStatus = ''
+    $hasTranscript = $true
     if ($isLive) {
       $agent = $agentMap[$sessionId]
       $session.pid = [int](Get-OptionalProperty $agent 'pid' $session.pid)
@@ -691,12 +1000,44 @@ function Invoke-WatchCycle {
       }
       if ($null -eq $session.absentSince) { $session.absentSince = $now.ToString('o') }
       $absentSeconds = ($now - [datetime]::Parse([string]$session.absentSince)).TotalSeconds
+      # 只在进程已退出时探测：live 分支不需要这个判断，而这里每轮都要重查——
+      # 转写可能在上一轮之后才落盘（会话跑完首回合再崩），缓存住 $false 会永久误判为不可恢复。
+      $hasTranscript = Test-TranscriptExists -SessionId $sessionId -CachedPath ([string]$session.transcriptPath)
+      if ($hasTranscript -and [string]::IsNullOrWhiteSpace([string]$session.transcriptPath)) {
+        $found = Get-ChildItem -LiteralPath (Join-Path $env:USERPROFILE '.claude\projects') -Recurse -File -Filter "$sessionId.jsonl" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $found) { $session.transcriptPath = $found.FullName }
+      }
     }
 
-    $decision = Get-WatchDecision -IsLive $isLive -ClaudeStatus $claudeStatus -HasLoop $hasLoop -HasChild $hasChild -AbsentSeconds $absentSeconds -AutoResume ([bool]$session.autoResume) -Attempts ([int]$session.resumeAttempts) -MaxAttempts ([int]$State.maxAttempts) -NoProgressSeconds $noProgressSeconds -StallSeconds ([int]$State.stallMinutes * 60)
+    $decision = Get-WatchDecision -IsLive $isLive -ClaudeStatus $claudeStatus -HasLoop $hasLoop -HasChild $hasChild -AbsentSeconds $absentSeconds -AutoResume ([bool]$session.autoResume) -Attempts ([int]$session.resumeAttempts) -MaxAttempts ([int]$State.maxAttempts) -NoProgressSeconds $noProgressSeconds -StallSeconds ([int]$State.stallMinutes * 60) -HasTranscript $hasTranscript
+    # 「无转写不可恢复」是个静默终态，日志里必须写明原因，否则用户只看到 NeedsUser 无从判断该做什么。
+    if ($decision -eq 'NeedsUser' -and -not $hasTranscript -and [bool]$session.autoResume -and [string]$session.lastDecision -ne 'NeedsUser') {
+      Write-WatchLog "会话 $($session.name)（$sessionId）从未产生转写文件，无法 --resume 恢复（原因：该会话没跑过任何一个回合就退出了）。请在原目录手动开新会话，本条不再尝试恢复。" 'WARN'
+    }
     if ([bool]$session.managed) {
       $decision = Resolve-ManagedDecision -Decision $decision -HookPhase ([string]$session.hookPhase) -ClaudeStatus $claudeStatus
     }
+    # SuspectedStuck 原先只是个标签、不触发任何动作（唯一动作分支是下面的 Resume），
+    # 于是「活着但卡住」——典型是命令卡在权限弹窗上等人点确认——守护器全程静默。
+    # 2026-07-25 实测：一条命中 ask 规则的命令卡了 2 小时 54 分钟，log 里一条 WARN 都没有。
+    # 这里给它接上真实动作：记 WARN + 桌面通知，去重闸门防每 5 秒刷屏。只告警不干预（见 Send-StallNotification）。
+    if ($decision -eq 'SuspectedStuck') {
+      $session.stallSeconds = [int]$noProgressSeconds
+      if (Test-ShouldNotifyStall -LastNotifiedAt ([string](Get-OptionalProperty $session 'stallNotifiedAt' '')) -Now $now) {
+        if ($WhatIfOnly) {
+          Write-WatchLog "Dry Run：会话 $($session.name) 疑似卡住 $([int]$noProgressSeconds) 秒，未发送通知。" 'WARN'
+        } else {
+          Send-StallNotification -Name ([string]$session.name) -SessionId $sessionId -StalledSeconds ([int]$noProgressSeconds) -Cwd ([string]$session.cwd)
+        }
+        $session.stallNotifiedAt = $now.ToString('o')
+      }
+    } elseif ([string]$session.lastDecision -eq 'SuspectedStuck') {
+      # 恢复进展后清闸门，下次再卡住能立即重新告警（否则 10 分钟窗口内的二次卡住会被吞掉）。
+      $session.stallNotifiedAt = $null
+      $session.stallSeconds = 0
+      Write-WatchLog "会话 $($session.name) 已恢复进展（此前疑似卡住）。"
+    }
+
     if ($decision -eq 'Resume') {
       if ($WhatIfOnly) {
         Write-WatchLog "Dry Run：会话 $($session.name) 已满足恢复条件，但未启动 Claude。" 'WARN'
@@ -725,6 +1066,10 @@ function Invoke-WatchCycle {
     }
   }
 
+  # 终态受管会话（进程已退出、超过保留窗口）在此收敛，避免面板堆幽灵行。
+  # 放在决策循环之后：此时本轮的 lastDecision / absentSince 已是最新值。
+  $State = Remove-DeadManagedSessions -State $State -LiveSessionIds $agentMap -Now $now
+
   Write-WatchState $State
   return $State
 }
@@ -743,7 +1088,21 @@ if ($SelfTest) {
     @{ Args = @{ IsLive=$false; HasChild=$true; AbsentSeconds=300; AutoResume=$true; Attempts=0; MaxAttempts=3 }; Expected='Resume' },
     @{ Args = @{ IsLive=$false; HasChild=$false; AbsentSeconds=30; AutoResume=$true }; Expected='Grace' },
     @{ Args = @{ IsLive=$false; HasChild=$false; AbsentSeconds=120; AutoResume=$true; Attempts=0; MaxAttempts=3 }; Expected='Resume' },
-    @{ Args = @{ IsLive=$false; HasChild=$false; AbsentSeconds=120; AutoResume=$true; Attempts=3; MaxAttempts=3 }; Expected='NeedsUser' }
+    @{ Args = @{ IsLive=$false; HasChild=$false; AbsentSeconds=120; AutoResume=$true; Attempts=3; MaxAttempts=3 }; Expected='NeedsUser' },
+    # ISSUES #1：/loop 会话进程退出即不恢复（其生命周期由 ScheduleWakeup 自管，重跑已完成 loop 伤害大于漏恢复）。
+    @{ Args = @{ IsLive=$false; HasLoop=$true; AutoResume=$true; AbsentSeconds=120 }; Expected='LoopEnded' },
+    # loop 会话的后台命令仍享 240s 礼让，loop 门不抢在礼让前拦。
+    @{ Args = @{ IsLive=$false; HasLoop=$true; HasChild=$true; AbsentSeconds=100; AutoResume=$true }; Expected='BackgroundWork' },
+    # 非 loop 会话恢复行为不变（回归保护）。
+    @{ Args = @{ IsLive=$false; HasLoop=$false; AutoResume=$true; AbsentSeconds=120; Attempts=0; MaxAttempts=3 }; Expected='Resume' },
+    # 活着的 loop 会话仍是定时休眠，不受进程退出分支的 loop 门影响。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasLoop=$true }; Expected='ScheduledSleep' },
+    # ISSUES #6：从未跑过回合的会话没有转写，--resume 必然 exit 1，不该浪费 3 次尝试。
+    @{ Args = @{ IsLive=$false; AutoResume=$true; AbsentSeconds=120; HasTranscript=$false }; Expected='NeedsUser' },
+    # 有转写则恢复行为不变（回归保护：新参数默认值不能让正常恢复失效）。
+    @{ Args = @{ IsLive=$false; AutoResume=$true; AbsentSeconds=120; HasTranscript=$true }; Expected='Resume' },
+    # 无转写也要先走满 Grace：刚启动的会话转写可能还没落盘，不能秒判不可恢复。
+    @{ Args = @{ IsLive=$false; AutoResume=$true; AbsentSeconds=30; HasTranscript=$false }; Expected='Grace' }
   )
   $passed = 0
   foreach ($case in $cases) {
@@ -787,6 +1146,27 @@ if ($SelfTest) {
   if ($remainingIds -notcontains 'live-external' -or $remainingIds -notcontains 'managed-absent') { throw 'live external or managed session was removed' }
   $passed++
 
+  # 幽灵受管会话清理：终态 + 进程退出 + 超过保留窗口才移除；恢复途中或未超窗必须保留。
+  $deadNow = Get-Date
+  $deadState = Get-DefaultState
+  $deadState.sessions = @(
+    [pscustomobject]@{ sessionId='dead-complete'; name='dead-complete'; managed=$true; lastDecision='Complete'; absentSince=$deadNow.AddSeconds(-400).ToString('o') },
+    [pscustomobject]@{ sessionId='dead-needsuser'; name='dead-needsuser'; managed=$true; lastDecision='NeedsUser'; absentSince=$deadNow.AddSeconds(-400).ToString('o') },
+    [pscustomobject]@{ sessionId='resuming'; name='resuming'; managed=$true; lastDecision='Resume'; absentSince=$deadNow.AddSeconds(-400).ToString('o') },
+    [pscustomobject]@{ sessionId='recent-complete'; name='recent-complete'; managed=$true; lastDecision='Complete'; absentSince=$deadNow.AddSeconds(-100).ToString('o') },
+    [pscustomobject]@{ sessionId='live-complete'; name='live-complete'; managed=$true; lastDecision='Complete'; absentSince=$deadNow.AddSeconds(-400).ToString('o') },
+    [pscustomobject]@{ sessionId='ext-complete'; name='ext-complete'; managed=$false; lastDecision='Complete'; absentSince=$deadNow.AddSeconds(-400).ToString('o') }
+  )
+  $deadState = Remove-DeadManagedSessions -State $deadState -LiveSessionIds @{ 'live-complete'=$true } -Now $deadNow -DeadRetentionSeconds 300
+  $deadRemaining = @($deadState.sessions | ForEach-Object { [string]$_.sessionId })
+  if ($deadRemaining -contains 'dead-complete') { throw 'terminal managed session (Complete, process gone, past window) must be removed' }
+  if ($deadRemaining -contains 'dead-needsuser') { throw 'terminal managed session (NeedsUser, process gone, past window) must be removed' }
+  if ($deadRemaining -notcontains 'resuming') { throw 'a resuming managed session (decision=Resume) must never be pruned as dead' }
+  if ($deadRemaining -notcontains 'recent-complete') { throw 'a recently-absent managed session (within retention window) must be kept' }
+  if ($deadRemaining -notcontains 'live-complete') { throw 'a live managed session must be kept even if last decision was Complete' }
+  if ($deadRemaining -notcontains 'ext-complete') { throw 'external sessions are not the job of dead-managed cleanup' }
+  $passed++
+
   $launchCommand = Get-ManagedChildCommand -Cwd 'C:\demo' -SessionId 'sid-launch' -SettingsPath 'C:\settings.json' -DisplayName 'demo' -SkipPermissions $true
   if ($launchCommand -notmatch '--session-id' -or $launchCommand -notmatch '--dangerously-skip-permissions') { throw 'managed launch must pin session id and honor skip-permissions' }
   $launchDefault = Get-ManagedChildCommand -Cwd 'C:\demo' -SessionId 'sid-launch' -SettingsPath 'C:\settings.json' -DisplayName 'demo'
@@ -797,6 +1177,9 @@ if ($SelfTest) {
   if ($resumeCommand -notmatch '-p --resume') { throw 'managed resume must run the continuation headless first (-p --resume)' }
   if ($resumeCommand -match '--session-id') { throw 'managed resume must not pass --session-id' }
   if ($resumeCommand -notmatch '意外退出') { throw 'managed resume must carry a continuation prompt so the Stop Hook can take over' }
+  if ($resumeCommand -notmatch '<watchdog-complete/>') { throw 'resume prompt must spell out the literal completion marker (ISSUES #3), or the executor guesses the syntax and loops to the cap' }
+  if ($resumeCommand -notmatch '<watchdog-blocked>') { throw 'resume prompt must spell out the literal blocked marker (ISSUES #3)' }
+  if ($resumeCommand -notmatch '历史工具结果') { throw 'resume prompt must tell the executor to ignore stale replayed tool_results and re-verify (ISSUES #2)' }
   if (@($resumeCommand -split "`n" | Where-Object { $_ -match '--resume' }).Count -lt 2) { throw 'managed resume must reopen an interactive window after the headless phase' }
   $passed++
 
@@ -807,10 +1190,87 @@ if ($SelfTest) {
   if ($launchPlain -match '\s-p\s') { throw 'plain managed launch must be interactive only' }
   $passed++
 
+  # 窗口标题必须嵌入 sessionId 前 8 位短码，否则面板双击无法把多个「Claude 守护会话」区分到具体会话。
+  $titleProbe = Get-ManagedChildCommand -Cwd 'C:\demo' -SessionId 'abcd1234-ef56-7890-abcd-ef1234567890' -SettingsPath 'C:\settings.json' -DisplayName 'demo'
+  if ($titleProbe -notmatch '\[abcd1234\]') { throw 'managed window title must embed the 8-char sessionId short code so the panel can focus the right terminal on double-click' }
+  # claude 运行时会持续改写终端标题，[短码] 会被冲掉——必须注入禁改写变量，聚焦功能才对真实会话成立。
+  if ($titleProbe -notmatch "CLAUDE_CODE_DISABLE_TERMINAL_TITLE='1'") { throw 'managed launch must disable claude terminal-title rewriting, or the short-code title dies at startup and focus never matches' }
+  $passed++
+
+  # 会话结束由 exit 0 收尾：WT 窗格 closeOnExit=graceful 只在退出码 0 时自关；
+  # 且无头阶段被杀/崩溃（非零退出）绝不能掉进交互 --resume 把刚关闭的会话复活成僵尸窗口。
+  if ($titleProbe -notmatch '(?m)^exit 0$') { throw 'managed child command must end with exit 0, or killed sessions leave dead WT panes behind' }
+  $resumeGuardProbe = Get-ManagedChildCommand -Cwd 'C:\demo' -SessionId 'sid-guard' -SettingsPath 'C:\settings.json' -DisplayName 'demo' -Prompt '任务' -IsResume $true
+  if ($resumeGuardProbe -notmatch '(?m)LASTEXITCODE -ne 0.*exit 0') { throw 'two-phase launch must bail out (exit 0) when the headless phase dies non-zero, or a killed session resurrects into an unguarded interactive window' }
+  $passed++
+
+  # 杀会话按 pid 链（claude 进程树），绝不按窗口标题杀进程：Windows Terminal 单进程承载
+  # 所有终端窗口，按标题杀中的是 WT 本体＝团灭用户全部终端（2026-07-26 实测）。
+  $killSnapshot = @(
+    [pscustomobject]@{ ProcessId=100; ParentProcessId=1;   Name='claude.exe' },
+    [pscustomobject]@{ ProcessId=110; ParentProcessId=100; Name='powershell.exe' },
+    [pscustomobject]@{ ProcessId=120; ParentProcessId=110; Name='cmd.exe' },
+    [pscustomobject]@{ ProcessId=130; ParentProcessId=100; Name='WindowsTerminal.exe' },
+    [pscustomobject]@{ ProcessId=140; ParentProcessId=1;   Name='WindowsTerminal.exe' },
+    [pscustomobject]@{ ProcessId=150; ParentProcessId=1;   Name='powershell.exe' }
+  )
+  $killPlan = @(Get-SessionKillPlan -ClaudePid 100 -Processes $killSnapshot)
+  if (@($killPlan) -notcontains 100 -or @($killPlan) -notcontains 110 -or @($killPlan) -notcontains 120) { throw 'kill plan must cover the claude process and its descendants' }
+  if (@($killPlan) -contains 130 -or @($killPlan) -contains 140) { throw 'kill plan must never include WindowsTerminal — killing the terminal host closes every terminal the user has open' }
+  if (@($killPlan) -contains 150) { throw 'kill plan must not include unrelated processes' }
+  if (@(Get-SessionKillPlan -ClaudePid 140 -Processes $killSnapshot).Count -ne 0) { throw 'a recycled pid now belonging to a non-claude process must yield an empty kill plan' }
+  if (@(Get-SessionKillPlan -ClaudePid 0 -Processes $killSnapshot).Count -ne 0) { throw 'pid 0 must yield an empty kill plan' }
+  if (@(Get-SessionKillPlan -ClaudePid 999 -Processes $killSnapshot).Count -ne 0) { throw 'a pid absent from the snapshot must yield an empty kill plan' }
+  $passed++
+
   $externalResumeBlocked = $false
   try { Start-ResumeSession -Session ([pscustomobject]@{ managed=$false; name='ext'; sessionId='x'; cwd='C:\' }) } catch { $externalResumeBlocked = $true }
   if (-not $externalResumeBlocked) { throw 'external sessions must never be auto-resumed' }
   $passed++
+
+  # 纳管守卫：只放行「外部会话」（managed=$false）且有正整数 pid；受管或无 pid 一律拒。
+  if (-not (Test-CanAdopt ([pscustomobject]@{ managed=$false; pid=123 }))) { throw 'external session with a live pid must be adoptable' }
+  if (Test-CanAdopt ([pscustomobject]@{ managed=$true; pid=123 })) { throw 'a managed session must not be adoptable (already guarded)' }
+  if (Test-CanAdopt ([pscustomobject]@{ managed=$false; pid=0 })) { throw 'a session without a live pid must not be adoptable (no window to close)' }
+  if (Test-CanAdopt $null) { throw 'a null session must not be adoptable' }
+  $passed++
+
+  # 关闭守卫：只对受管会话提供「关闭窗口」；外部窗口不代用户关。
+  if (-not (Test-CanClose ([pscustomobject]@{ managed=$true }))) { throw 'a managed session window must be closable' }
+  if (Test-CanClose ([pscustomobject]@{ managed=$false })) { throw 'external session windows must not be closed on the user behalf' }
+  if (Test-CanClose $null) { throw 'a null session must not be closable' }
+  $passed++
+
+  # 卡住告警去重闸门：SuspectedStuck 每 5 秒复判一次，无闸门会刷屏；但也不能「提一次就永不再提」。
+  # 这组断言守住 2026-07-25 修的核心缺陷：在此之前 SuspectedStuck 完全无动作，卡死 2.9 小时零告警。
+  $stallNow = [datetime]::Parse('2026-07-25T20:00:00')
+  if (-not (Test-ShouldNotifyStall -LastNotifiedAt '' -Now $stallNow)) { throw 'first stall detection must always notify' }
+  if (-not (Test-ShouldNotifyStall -LastNotifiedAt $null -Now $stallNow)) { throw 'a null last-notified timestamp must notify' }
+  if (-not (Test-ShouldNotifyStall -LastNotifiedAt 'not-a-date' -Now $stallNow)) { throw 'an unparsable timestamp must fail open and notify' }
+  if (Test-ShouldNotifyStall -LastNotifiedAt '2026-07-25T19:59:00' -Now $stallNow) { throw 'must not re-notify within the repeat window (60s < 600s)' }
+  if (-not (Test-ShouldNotifyStall -LastNotifiedAt '2026-07-25T19:45:00' -Now $stallNow)) { throw 'must re-notify once the repeat window elapses (900s >= 600s)' }
+  $passed++
+
+  # harness 默认只容忍 9 次连续 Stop Hook block，而本钩子设计上限是 20 次。不抬这个环境变量，
+  # 第 9 次就会被强制结束回合、iterations 归零重数，20 次上限永远走不到（ISSUES #9）。
+  $capProbe = Get-ManagedChildCommand -Cwd 'C:\demo' -SessionId 'sid-cap' -SettingsPath 'C:\settings.json' -DisplayName 'demo'
+  if ($capProbe -notmatch 'CLAUDE_CODE_STOP_HOOK_BLOCK_CAP') { throw 'managed launch must raise the harness stop-hook block cap, or the 20-iteration budget is unreachable' }
+  if ($capProbe -notmatch "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP='25'") { throw 'the raised cap must exceed the hook own MaxIterations (20), so the hook decides when to stop, not the harness' }
+  $passed++
+
+  # 转写存在性探测：无转写的会话 --resume 必然 exit 1，不能浪费 3 次恢复尝试（ISSUES #6）。
+  $transcriptProbeId = [guid]::NewGuid().ToString()
+  if (Test-TranscriptExists -SessionId $transcriptProbeId -CachedPath '') { throw 'a session that never ran a turn has no transcript and must not be reported resumable' }
+  $tempTranscript = Join-Path $env:TEMP "wd-selftest-$transcriptProbeId.jsonl"
+  Set-Content -LiteralPath $tempTranscript -Value '{}' -Encoding UTF8
+  try {
+    if (-not (Test-TranscriptExists -SessionId $transcriptProbeId -CachedPath $tempTranscript)) { throw 'a cached transcript path that exists must be honored without a full disk scan' }
+  } finally {
+    Remove-Item -LiteralPath $tempTranscript -Force -ErrorAction SilentlyContinue
+  }
+  if (Test-TranscriptExists -SessionId $transcriptProbeId -CachedPath $tempTranscript) { throw 'a stale cached path must fall back to the disk scan and report missing' }
+  $passed++
+
   Write-Output "Self-test passed: $passed cases"
   exit 0
 }
@@ -822,6 +1282,24 @@ if ($LaunchManaged) {
   $permissionNote = if ($SkipPermissions) { '，无人值守（跳过权限确认）' } else { '' }
   Write-WatchLog "已启动受管 Claude $($launchResult.name)，sessionId=$($launchResult.sessionId)，工作目录=$($launchResult.cwd)$permissionNote。"
   $launchResult | ConvertTo-Json -Compress
+  exit 0
+}
+
+if ($AdoptExternal) {
+  $result = Invoke-AdoptExternal -SessionId $SessionId -SkipPermissions ([bool]$SkipPermissions)
+  $result | ConvertTo-Json -Compress
+  exit 0
+}
+
+if ($CloseManaged) {
+  $result = Invoke-CloseManaged -SessionId $SessionId
+  $result | ConvertTo-Json -Compress
+  exit 0
+}
+
+if ($Refresh) {
+  $result = Invoke-RefreshSessions
+  $result | ConvertTo-Json -Compress
   exit 0
 }
 

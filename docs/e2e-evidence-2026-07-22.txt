@@ -14,7 +14,7 @@ step-5.txt  1B  09:23:19  content=[5]
     "sessionId":  "58585400-9c73-461e-af28-6706e857cfa1",
     "managed":  true,
     "name":  "e2e-crash-demo",
-    "cwd":  "C:\\Users\\LKs\\Documents\\Codex\\2026-07-21\\new-chat\\outputs\\Claude-Watchdog\\e2e-lab",
+    "cwd":  "C:\\Users\\<user>\\Documents\\Codex\\2026-07-21\\new-chat\\outputs\\Claude-Watchdog\\e2e-lab",
     "phase":  "complete",
     "reason":  "",
     "iterations":  0,
@@ -27,9 +27,9 @@ step-5.txt  1B  09:23:19  content=[5]
 }
 
 --- watchdog.log 关键行:
-2026-07-22 08:59:30 [INFO] 已启动受管 Claude e2e-lab，sessionId=fb60e8b5-6140-4066-acd7-54c1a54a6456，工作目录=C:\Users\LKs\Documents\Codex\2026-07-21\new-chat\outputs\Claude-Watchdog\e2e-lab，无人值守（跳过权限确认）。
+2026-07-22 08:59:30 [INFO] 已启动受管 Claude e2e-lab，sessionId=fb60e8b5-6140-4066-acd7-54c1a54a6456，工作目录=C:\Users\<user>\Documents\Codex\2026-07-21\new-chat\outputs\Claude-Watchdog\e2e-lab，无人值守（跳过权限确认）。
 2026-07-22 08:59:40 [INFO] 已登记会话 e2e-lab (fb60e8b5-6140-4066-acd7-54c1a54a6456)：受管会话，允许恢复。
-2026-07-22 09:09:32 [INFO] 已启动受管 Claude e2e-crash-demo，sessionId=58585400-9c73-461e-af28-6706e857cfa1，工作目录=C:\Users\LKs\Documents\Codex\2026-07-21\new-chat\outputs\Claude-Watchdog\e2e-lab，无人值守（跳过权限确认）。
+2026-07-22 09:09:32 [INFO] 已启动受管 Claude e2e-crash-demo，sessionId=58585400-9c73-461e-af28-6706e857cfa1，工作目录=C:\Users\<user>\Documents\Codex\2026-07-21\new-chat\outputs\Claude-Watchdog\e2e-lab，无人值守（跳过权限确认）。
 2026-07-22 09:09:44 [INFO] 已登记会话 e2e-crash-demo (58585400-9c73-461e-af28-6706e857cfa1)：受管会话，允许恢复。
 2026-07-22 09:09:44 [INFO] 会话 e2e-crash-demo：等待输入；Claude 状态=unknown；最近命令=。
 2026-07-22 09:10:25 [INFO] 会话 e2e-crash-demo：后台任务仍在运行；Claude 状态=；最近命令=。

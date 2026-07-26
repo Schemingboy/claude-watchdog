@@ -1,7 +1,9 @@
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$hookPath = Join-Path $PSScriptRoot 'ManagedStopHook.ps1'
+# 测试脚本移入 tests/ 后，被测脚本与 managed-state 仍在仓库根，上跳一级定位。
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$hookPath = Join-Path $repoRoot 'ManagedStopHook.ps1'
 . $hookPath -LibraryOnly
 
 function Assert-Equal {
@@ -60,19 +62,19 @@ try {
   if (($firstErrorOutput -join '') -notmatch '"decision":"block"') { throw 'first api-error turn should block and retry once' }
   $secondErrorOutput = $errorInput | & powershell -NoProfile -ExecutionPolicy Bypass -File $hookPath
   if (-not [string]::IsNullOrWhiteSpace(($secondErrorOutput -join ''))) { throw 'second consecutive api-error turn should allow (needs_user)' }
-  $errorState = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "managed-state\$errorSessionId.json") | ConvertFrom-Json
+  $errorState = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "managed-state\$errorSessionId.json") | ConvertFrom-Json
   if ([string]$errorState.phase -ne 'needs_user') { throw "after two api-error turns phase should be needs_user, got $($errorState.phase)" }
 
   # MarkStart：新任务提交把 complete/needs_user 翻成 working（否则新任务首回合崩溃不会被恢复）
   $markOutput = $errorInput | & powershell -NoProfile -ExecutionPolicy Bypass -File $hookPath -MarkStart
   if (-not [string]::IsNullOrWhiteSpace(($markOutput -join ''))) { throw 'MarkStart should produce no output' }
-  $markState = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "managed-state\$errorSessionId.json") | ConvertFrom-Json
+  $markState = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "managed-state\$errorSessionId.json") | ConvertFrom-Json
   if ([string]$markState.phase -ne 'working') { throw "after MarkStart phase should be working, got $($markState.phase)" }
   if ([int]$markState.iterations -ne 0 -or [int]$markState.emptyTurns -ne 0) { throw 'MarkStart must reset iteration counters' }
 } finally {
   Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
   # 只清理本测试产生的会话状态文件，不能动真实 managed-state 目录。
-  Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'managed-state') -Filter '*.json' -ErrorAction SilentlyContinue |
+  Get-ChildItem -LiteralPath (Join-Path $repoRoot 'managed-state') -Filter '*.json' -ErrorAction SilentlyContinue |
     Where-Object { $_.BaseName -eq $sessionId -or ($null -ne (Get-Variable -Name errorSessionId -ErrorAction SilentlyContinue) -and $_.BaseName -eq $errorSessionId) } |
     Remove-Item -Force -ErrorAction SilentlyContinue
 }

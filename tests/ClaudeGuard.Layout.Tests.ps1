@@ -1,7 +1,8 @@
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+# 测试脚本移入 tests/ 后，被测的 ClaudeGuard.ps1 仍在仓库根，上跳一级定位。
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $GuardPath = Join-Path $Root 'ClaudeGuard.ps1'
 $Artifacts = Join-Path $env:TEMP 'claude-guard-layout-tests'
 $expectedDpi = [int](Get-ItemProperty -LiteralPath 'HKCU:\Control Panel\Desktop\WindowMetrics').AppliedDPI
@@ -58,8 +59,8 @@ function Invoke-RenderCheck {
   if (@($report.problems).Count -gt 0) {
     throw "$Name has clipped or overlapping controls: $($report.problems -join '; ')"
   }
-  if ($report.visibleButtons -ne 6) {
-    throw "$Name expected 6 visible action buttons, got $($report.visibleButtons)."
+  if ($report.visibleButtons -ne 8) {
+    throw "$Name expected 8 visible action buttons, got $($report.visibleButtons)."
   }
   if ($report.visibleColumns -ne 7) {
     throw "$Name expected 7 visible table columns, got $($report.visibleColumns)."
@@ -80,7 +81,7 @@ function Invoke-RenderCheck {
 
 $results = @(
   Invoke-RenderCheck -Name 'default-1180x680' -Width 1180 -Height 680
-  Invoke-RenderCheck -Name 'minimum-900x520' -Width 900 -Height 520
+  Invoke-RenderCheck -Name 'minimum-1040x520' -Width 1040 -Height 520
 )
 
 $guardSource = Get-Content -Raw -LiteralPath $GuardPath
