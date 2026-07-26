@@ -68,14 +68,14 @@ Claude Code 自己数「Stop Hook 连续 block 了几次」，默认第 9 次就
 `--resume` 的唯一前提是磁盘上存在 `~\.claude\projects\**\<sessionId>.jsonl`。从未跑过任何回合的会话没有转写，`--resume` 立即 exit 1 报 `No conversation found with session ID`，而 `Start-ManagedConsole` 用 `WScript.Shell.Run` 拿不到退出码，守护器完全感知不到失败，只能干等 90s grace 反复重试到耗尽配额（ISSUES #6）。故 `Get-WatchDecision` 有 `-HasTranscript` 门（`Test-TranscriptExists`），位置在 90s Grace **之后**——刚启动的会话要留够时间写转写，抢在 Grace 前判会把正常启动误杀成不可恢复。这个探测**不能缓存 `$false`**：会话可能跑完首回合才崩，缓存住就永久误判。
 
 ### 「加入受管」只能重启式，不能热挂 Hook
-运行中的进程无法补挂 Stop Hook（Hook 只在启动时随 `--settings` 装配）。故「纳管外部会话」= 写受管 manifest → 关旧窗口 → 同 `sessionId` 用 `--resume` 重开受守护窗口（`Invoke-AdoptExternal`）。别试图给活进程原地注入 Hook。取舍详见 `docs/设计.md`。
+运行中的进程无法补挂 Stop Hook（Hook 只在启动时随 `--settings` 装配）。故「纳管外部会话」= 写受管 manifest → 结束旧会话进程（`Get-SessionKillPlan` pid 链）→ 同 `sessionId` 用 `--resume` 重开受守护窗口（`Invoke-AdoptExternal`）。别试图给活进程原地注入 Hook。取舍详见 `docs/设计.md`。
 
 ## 改完必跑的验证
 
 两个 `*.Tests.ps1` 是**纯断言脚本，不用 `Describe`/`It`**。用 `Invoke-Pester` 跑它们会报「0 用例」且退出码 0——看着通过，其实一条没跑。必须直接执行：
 
 ```powershell
-.\ClaudeWatchdog.ps1 -SelfTest                       # 决策矩阵 + 命令拼装 + 纳管/关闭/卡住闸门/转写守卫，34 用例
+.\ClaudeWatchdog.ps1 -SelfTest                       # 决策矩阵 + 命令拼装 + 纳管/关闭/卡住闸门/转写守卫/kill-plan，36 用例
 powershell -NoProfile -File .\tests\ManagedStopHook.Tests.ps1      # 期望 "Hook self-test passed: 10 protocol cases"
 powershell -NoProfile -File .\tests\ClaudeGuard.Layout.Tests.ps1   # 期望 "PASS: ... without clipping"
 ```
