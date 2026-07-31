@@ -64,6 +64,20 @@ Claude Code 自己数「Stop Hook 连续 block 了几次」，默认第 9 次就
 ### 卡住检测只告警，不干预
 `SuspectedStuck`（busy 且转写 `stallMinutes` 无更新）只写 WARN + 桌面通知，**不自动杀进程/重启**——活着但卡住的会话被杀会丢整个上下文，代价高于继续等，且卡住原因多需人看一眼才能判。改动作分支时保留 `Test-ShouldNotifyStall` 去重闸门（每 5 秒轮询会复判，无闸门必刷屏）。
 
+### API 报错回合不触发 Stop Hook —— 渠道故障必须由主循环检测
+**硬事实：API 错误终止回合时 Claude Code 不调用 Stop Hook**，`ManagedStopHook.ps1` 的空回合检测在这条路径上是死代码（实测证据见 `docs/ISSUES.md` #11）。报错后 claude 进程仍活着、status 转 idle，若不处理会被主循环误判成「等待输入」。检测靠 `Get-TranscriptTailError`（只扫转写尾部 60 行）+ `Get-ApiErrorClass`（归类+建议）→ 新决策 `ChannelError`。三条不能动的约束：
+- **busy 优先于 ChannelError**：新回合在跑说明渠道通了，尾部旧报错不该再告警（否则告警永远清不掉）。
+- **`Resolve-ManagedDecision` 必须让 ChannelError 短路返回**：报错不触发 Hook，manifest 的 `phase` 停在旧值，被 `complete`/`needs_user` 盖掉就又静默。
+- **只扫尾部且只在非 busy 时扫**：受管转写可达 1.4 MB+，每 5 秒全读会拖垮老机器。
+
+### 渠道故障退避重试自愈（用户 2026-07-31 裁决，不是只告警）
+502/503 是中转站上游短暂抖动，能自愈的不该停下等人。`ChannelError` 是可自愈状态：`Get-ChannelRetryPlan` 退避 **1/3/7 分钟**，最多自动重开 **3 次**，耗尽转 `NeedsUser` 叫人（与该设计取值依据均见 `docs/ISSUES.md` #11）。关键规则：
+- **退避计时基准 = 首次检出故障时刻（`channelErrorSince`），不是「上次重试时刻」**。以重试时刻为基准，首轮该字段永远为空 → 每轮重判「首次」→ **永远停在 wait、一次都不重试**（2026-07-31 实际踩到）。`-SelfTest` 有 40 分钟时序断言守这个坑。
+- **自动续跑 = 杀进程 + 同 sessionId `--resume` 重开**（`Restart-ChannelErrorSession`）：报错后进程仍活着，但守护器**没有 stdin 通道**能注入「继续」，原地续跑架构上做不到。代价：重开瞬间未提交的键盘输入会丢（用户已接受）。
+- `PromptTooLong` 不参与重试：重开一样超限，只会白烧配额，直接叫人。
+- `Get-ApiErrorClass` 规则顺序即优先级：具体特征在前、`Upstream5xx` 兜底在后，否则 `502...TLS handshake` 被通用 5xx 吃掉，丢掉「检查 Clash 端口 7897」这条建议。
+- `Get-ChannelDiagnosis` 有意**不读** `cc-switch.db` 的 `provider_health`：WinPS 5.1 无内置 SQLite 驱动、外部 `sqlite3.exe` 本机未装，硬写就是永远返回 `$null` 的死代码。日后想拿真熔断状态须先确认 sqlite3.exe 可用。
+
 ### 恢复前必须确认转写已落盘
 `--resume` 的唯一前提是磁盘上存在 `~\.claude\projects\**\<sessionId>.jsonl`。从未跑过任何回合的会话没有转写，`--resume` 立即 exit 1 报 `No conversation found with session ID`，而 `Start-ManagedConsole` 用 `WScript.Shell.Run` 拿不到退出码，守护器完全感知不到失败，只能干等 90s grace 反复重试到耗尽配额（ISSUES #6）。故 `Get-WatchDecision` 有 `-HasTranscript` 门（`Test-TranscriptExists`），位置在 90s Grace **之后**——刚启动的会话要留够时间写转写，抢在 Grace 前判会把正常启动误杀成不可恢复。这个探测**不能缓存 `$false`**：会话可能跑完首回合才崩，缓存住就永久误判。
 
@@ -75,7 +89,7 @@ Claude Code 自己数「Stop Hook 连续 block 了几次」，默认第 9 次就
 两个 `*.Tests.ps1` 是**纯断言脚本，不用 `Describe`/`It`**。用 `Invoke-Pester` 跑它们会报「0 用例」且退出码 0——看着通过，其实一条没跑。必须直接执行：
 
 ```powershell
-.\ClaudeWatchdog.ps1 -SelfTest                       # 决策矩阵 + 命令拼装 + 纳管/关闭/卡住闸门/转写守卫/kill-plan，36 用例
+.\ClaudeWatchdog.ps1 -SelfTest                       # 决策矩阵 + 命令拼装 + 纳管/关闭/卡住闸门/转写守卫/kill-plan/渠道故障分类与退避时序，57 用例
 powershell -NoProfile -File .\tests\ManagedStopHook.Tests.ps1      # 期望 "Hook self-test passed: 10 protocol cases"
 powershell -NoProfile -File .\tests\ClaudeGuard.Layout.Tests.ps1   # 期望 "PASS: ... without clipping"
 ```

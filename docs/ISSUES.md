@@ -6,7 +6,22 @@
 
 ## 未关闭
 
-（暂无）
+### #11 渠道故障（502/503）检测与自动恢复 · 已实现，待现场验证
+
+**现象（2026-07-31 实测坐实）**：受管会话累计 43 次 `isApiErrorMessage:true`，其中仅 6 次在 ±90 秒内有 Hook 日志且都是巧合撞上相邻回合；2026-07-30 那 10 次 502/503 的 Hook 日志一条没有。**API 错误终止回合时 Claude Code 不触发 Stop Hook**，`ManagedStopHook.ps1` 的 `emptyTurns` 空回合检测在这条路径上根本不会被执行到。主循环那边，报错后进程仍活着、status 转 idle → 误判成「等待输入」，两层守护同时失明。
+
+**修复**：主循环扫转写尾部（`Get-TranscriptTailError`）检测报错 → 新决策 `ChannelError`；按 `Get-ChannelRetryPlan` 退避 1/3/7 分钟自动重开续跑（`Restart-ChannelErrorSession`，杀 pid 链 + 同 sessionId `--resume`）最多 3 次，耗尽才转 `NeedsUser` 通知用户。
+
+**退避取值依据**：87 个样本，报错→下次成功回合中位 218s（p25=50s，含人类反应时间、真实更快）；用户手动打「继续」的中位延迟约 20 分钟、最长 8.5 小时。故 1/3/7 分钟覆盖实测 p75=844s 且仍快于人工。与用户全局 CLAUDE.md「连续报错 2 次即停」不冲突——那条针对盲目立即重试，退避重试有上限有升级路径。
+
+**调试陷阱（已修）**：退避计时最初以「上次重试时刻」为基准，首轮该字段永远为空 → 永远停在 wait 一次都不重试。基准必须是「首次检出故障时刻」`channelErrorSince`。`-SelfTest` 有 40 分钟时序回归断言守。
+
+**遗留待现场验证**：
+- 真实故障时确认 `watchdog.log` 出现「已自动重开会话续跑（第 N/3 次）」。
+- `Get-ChannelDiagnosis` 只能给配置开关（本地代理/failover/CCS 进程存活），**拿不到真实熔断状态**——本机未装 `sqlite3.exe`，WinPS 5.1 无内置 SQLite 驱动。要拿到需装 sqlite3（用户未确认，属系统级变更）。
+- 面板不展示 `ChannelError`（避开按钮三处联动红线，仅经 `Get-StateLabel` 显示「渠道故障」文字）。
+
+---
 
 ---
 

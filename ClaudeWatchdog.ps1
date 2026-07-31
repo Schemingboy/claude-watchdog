@@ -203,6 +203,20 @@ $ManagedResumePrompt = '守护器检测到原 Claude 进程意外退出，已按
 如果必须由用户处理才能继续（登录、授权、验证码、需要用户做选择、额度耗尽、持续渠道错误、缺必要输入等），在最后一行输出（把「简短原因」换成实际原因）：
 <watchdog-blocked>简短原因</watchdog-blocked>'
 
+# 渠道故障专用续行 prompt：与崩溃恢复分开写，因为语境不同——进程没崩，是上游中转站
+# 502/503 抖了一下把回合打断了。措辞要让执行方明白「上一条报错不是你的错、也不是任务状态」，
+# 否则它可能把报错文本当成任务的一部分去分析。完成/阻塞标记必须与另两处逐字一致（见 CLAUDE.md 红线）。
+$ManagedChannelRetryPrompt = '守护器检测到上一回合被接口错误（中转站 502/503 一类）打断，已自动重开会话续跑。那条报错是渠道层的临时故障，不是任务内容，也不代表任务状态，请忽略它本身。
+
+请核对最初的任务目标和当前实际进度，只继续未完成的部分，不要重复已完成的步骤。
+
+【重要·状态判断】本次恢复装回的上下文里可能混有上一会话的历史工具结果（旧的文件列表、命令输出、磁盘快照），它们可能早已过时。任何关于「任务做到哪一步、某文件是否已写、某步骤是否已完成」的判断，都必须以你现在这一回合重新执行的核验为准：重新读文件、重新跑命令、重新看测试与日志，不要相信上下文里遗留的历史工具结果。
+
+【完成与阻塞标记·必须一字不差】核验后，如果整个任务确已完成，把这一行放在你回复的最后一行（不要提前输出）：
+<watchdog-complete/>
+如果必须由用户处理才能继续（登录、授权、验证码、需要用户做选择、额度耗尽、缺必要输入等），在最后一行输出（把「简短原因」换成实际原因）：
+<watchdog-blocked>简短原因</watchdog-blocked>'
+
 function Write-WatchLog {
   param([string]$Message, [string]$Level = 'INFO')
   $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
@@ -252,6 +266,11 @@ function Read-WatchState {
     if ($null -eq $session.PSObject.Properties['lastSeen']) { $session | Add-Member -NotePropertyName lastSeen -NotePropertyValue '' }
     if ($null -eq $session.PSObject.Properties['stallNotifiedAt']) { $session | Add-Member -NotePropertyName stallNotifiedAt -NotePropertyValue $null }
     if ($null -eq $session.PSObject.Properties['stallSeconds']) { $session | Add-Member -NotePropertyName stallSeconds -NotePropertyValue 0 }
+    if ($null -eq $session.PSObject.Properties['apiErrorNotifiedAt']) { $session | Add-Member -NotePropertyName apiErrorNotifiedAt -NotePropertyValue $null }
+    if ($null -eq $session.PSObject.Properties['apiErrorClass']) { $session | Add-Member -NotePropertyName apiErrorClass -NotePropertyValue '' }
+    if ($null -eq $session.PSObject.Properties['channelRetryAttempts']) { $session | Add-Member -NotePropertyName channelRetryAttempts -NotePropertyValue 0 }
+    if ($null -eq $session.PSObject.Properties['channelRetryAt']) { $session | Add-Member -NotePropertyName channelRetryAt -NotePropertyValue $null }
+    if ($null -eq $session.PSObject.Properties['channelErrorSince']) { $session | Add-Member -NotePropertyName channelErrorSince -NotePropertyValue $null }
   }
   return $state
 }
@@ -422,6 +441,112 @@ function Test-TranscriptExists {
   return ($null -ne $found)
 }
 
+function Get-ApiErrorClass {
+  # 把一条 API 报错原文归类，并给出可直接照做的处置建议。纯函数，供 -SelfTest 断言。
+  # 分类顺序即优先级：具体特征在前、5xx 兜底在后，否则「502 请求转发失败: TLS handshake」
+  # 会先被通用 5xx 规则吃掉，丢掉真正有用的那条建议。
+  param([string]$Text)
+  $rules = @(
+    @{ Class='TlsHandshake'; Pattern='TLS handshake failed|tls handshake eof'
+       Advice='转发代理直连上游被 GFW reset。检查 CC Switch「全局出站代理」是否填了 Clash 端口 http://127.0.0.1:7897（注意本机是 7897，不是输入框示例的 7890），并确认 Clash 正在运行。' },
+    @{ Class='AllProvidersTripped'; Pattern='所有供应商已熔断|无可用渠道'
+       Advice='本地熔断器在拒绝请求，请求根本没发出去。先等 30 秒冷却自愈；若持续亮红但直连实测该档正常，那是「熔断粘滞」——备档排在主档后面永远等不到 half-open，需删 provider_health 对应行并重启 CC Switch（含托盘）。' },
+    @{ Class='NoAccounts'; Pattern='No available accounts'
+       Advice='站方该模型的账号池为空。多为「模型 id 带 [1M] 后缀但站方没开 1M 池」，换用裸模型 id 或改用其他档位。' },
+    @{ Class='RateLimited'; Pattern='429|Request rejected'
+       Advice='撞到上游每分钟限速。停止重试，间隔 20 秒以上再发；连续重试会把熔断器一并打跳。' },
+    @{ Class='ConnectionLost'; Pattern='ECONNRESET|Unable to connect to API|Connection closed mid-response'
+       Advice='到网关的连接被中断。先确认 Clash 与本地网关 127.0.0.1:15721 都还活着，再看是否整条链路都在报错。' },
+    @{ Class='PromptTooLong'; Pattern='Prompt is too long|prompt is too long'
+       Advice='上下文超限，不是渠道故障。需要压缩会话或换 1M 上下文档位，自动续行解决不了。' },
+    @{ Class='Upstream5xx'; Pattern='\b(50\d|52\d)\b'
+       Advice='上游返回 5xx。多为站方服务端临时故障，等待并观察是否自愈；持续不恢复就换档。' }
+  )
+  foreach ($rule in $rules) {
+    if ($Text -match $rule.Pattern) {
+      return [pscustomobject]@{ class=$rule.Class; advice=$rule.Advice }
+    }
+  }
+  return [pscustomobject]@{ class='Unknown'; advice='未识别的接口报错。建议用 ai-infra-doctor skill 按 SOP 排查渠道与代理链路。' }
+}
+
+function Get-TranscriptTailError {
+  # 判断一个会话的最后一轮对话是不是「以 API 报错收尾」。
+  # 为什么必须由 Watchdog 主循环做这件事：API 错误终止回合时 Claude Code **不触发 Stop Hook**
+  # （2026-07-31 实测 43 次报错仅 6 次在 ±90s 内有 Hook 日志，且都是撞上相邻回合的巧合），
+  # 所以 ManagedStopHook 里那套 emptyTurns 检测在这条路径上根本不会被调用到。
+  # 只读尾部 N 行：受管转写实测能到 1.4 MB+，每 5 秒全量读会拖垮老机器。
+  param([string]$TranscriptPath, [int]$TailLines = 60)
+  $none = [pscustomobject]@{ isError=$false; text=''; class=''; advice='' }
+  if ([string]::IsNullOrWhiteSpace($TranscriptPath) -or -not (Test-Path -LiteralPath $TranscriptPath)) { return $none }
+  try {
+    $lines = @(Get-Content -LiteralPath $TranscriptPath -Tail $TailLines -ErrorAction Stop)
+  } catch {
+    return $none
+  }
+  $lastText = ''
+  $lastIsError = $false
+  foreach ($line in $lines) {
+    try { $entry = $line | ConvertFrom-Json } catch { continue }
+    $role = ''
+    if ($null -ne $entry.PSObject.Properties['message'] -and $null -ne $entry.message) { $role = [string]$entry.message.role }
+    if ($role -ne 'assistant' -and $role -ne 'user') { continue }
+    # 工具结果回填是同一回合的中间产物，不是「最后一轮对话」，跳过后才不会把
+    # 报错前的那次 tool_result 误当成正常收尾。
+    $isToolResult = $false
+    foreach ($block in @($entry.message.content)) {
+      if ($block -isnot [string] -and $null -ne $block.PSObject.Properties['type'] -and [string]$block.type -eq 'tool_result') { $isToolResult = $true; break }
+    }
+    if ($isToolResult) { continue }
+    $entryIsError = $null -ne $entry.PSObject.Properties['isApiErrorMessage'] -and [bool]$entry.isApiErrorMessage
+    $text = ''
+    foreach ($block in @($entry.message.content)) {
+      if ($block -isnot [string] -and $null -ne $block.PSObject.Properties['type'] -and [string]$block.type -eq 'text') { $text = [string]$block.text }
+    }
+    if ($role -eq 'assistant' -and -not $entryIsError -and $text -match '^\s*API Error:') { $entryIsError = $true }
+    $lastIsError = $entryIsError
+    $lastText = $text
+  }
+  if (-not $lastIsError) { return $none }
+  $classified = Get-ApiErrorClass -Text $lastText
+  return [pscustomobject]@{ isError=$true; text=$lastText; class=$classified.class; advice=$classified.advice }
+}
+
+function Get-ChannelRetryPlan {
+  # 502/503 几乎都是中转站上游的**短暂**抖动：实测 87 个样本，报错到下一次成功回合中位数
+  # 仅 218 秒（p25=50s），而这个数字还含人类反应时间，真实恢复更快。所以正确做法是退避重试
+  # 自愈，而不是停下来等人——用户手动打「继续」的实测中位延迟约 20 分钟，最长 8.5 小时，
+  # 自愈窗口全浪费在「没人发现」上。
+  #
+  # 退避 1/3/7 分钟覆盖实测 p75（844s）。三次都失败说明不是短暂抖动（渠道真死、额度耗尽、
+  # 配置错误），继续重试只会空转，转 NeedsUser 叫人。纯函数，供 -SelfTest 断言。
+  #
+  # ⚠️ 计时基准是 $ErrorSince（首次检出故障的时刻）而**不是**「上次重试时刻」：首次 wait 期间
+  # 还没发生过任何重试，若以重试时刻为基准，那个字段永远为空 → 每轮都重判「首次」→ 永远
+  # 停在 wait，一次都不会重试（2026-07-31 时序模拟中实际踩到）。以 ErrorSince 为基准后，
+  # 每次重试把它重置为当前时刻，退避窗口自然递推。
+  param(
+    [int]$Attempts = 0,
+    [string]$ErrorSince = '',
+    [datetime]$Now = (Get-Date),
+    [int[]]$BackoffSeconds = @(60, 180, 420)
+  )
+  if ($Attempts -ge $BackoffSeconds.Count) {
+    return [pscustomobject]@{ action='giveup'; waitSeconds=0; attempt=$Attempts }
+  }
+  $wait = $BackoffSeconds[$Attempts]
+  # 基准缺失（首轮刚检出，调用方还没来得及落盘）视为刚刚开始，等满一个完整窗口。
+  if ([string]::IsNullOrWhiteSpace($ErrorSince)) {
+    return [pscustomobject]@{ action='wait'; waitSeconds=$wait; attempt=$Attempts }
+  }
+  try { $since = [datetime]::Parse($ErrorSince) } catch { return [pscustomobject]@{ action='wait'; waitSeconds=$wait; attempt=$Attempts } }
+  $elapsed = ($Now - $since).TotalSeconds
+  if ($elapsed -ge $wait) {
+    return [pscustomobject]@{ action='retry'; waitSeconds=0; attempt=($Attempts + 1) }
+  }
+  return [pscustomobject]@{ action='wait'; waitSeconds=[int][math]::Ceiling($wait - $elapsed); attempt=$Attempts }
+}
+
 function Get-WatchDecision {
   param(
     [bool]$IsLive = $false,
@@ -434,12 +559,18 @@ function Get-WatchDecision {
     [int]$MaxAttempts = 3,
     [double]$NoProgressSeconds = 0,
     [double]$StallSeconds = 1200,
-    [bool]$HasTranscript = $true
+    [bool]$HasTranscript = $true,
+    [bool]$HasApiError = $false
   )
 
   if ($IsLive) {
     if ($ClaudeStatus -eq 'busy' -and $NoProgressSeconds -ge $StallSeconds) { return 'SuspectedStuck' }
+    # busy 优先于 ChannelError：会话已经在跑新回合了，说明渠道至少这一刻是通的，
+    # 转写尾部那条旧报错不该再触发告警。
     if ($ClaudeStatus -eq 'busy') { return 'Working' }
+    # 进程活着、状态 idle、但最后一轮是 API 报错——这正是两层守护此前的共同盲区：
+    # Hook 没被调用，主循环把它判成「等待输入」，日志里一片祥和（2026-07-30 实测 10 次全落这里）。
+    if ($HasApiError) { return 'ChannelError' }
     if ($HasLoop) { return 'ScheduledSleep' }
     return 'Waiting'
   }
@@ -519,6 +650,11 @@ function Add-CurrentSessions {
       lastDecision = ''
       stallNotifiedAt = $null
       stallSeconds = 0
+      apiErrorNotifiedAt = $null
+      apiErrorClass = ''
+      channelRetryAttempts = 0
+      channelRetryAt = $null
+      channelErrorSince = $null
     }
     $scope = if ($isManaged) { '受管会话，允许恢复' } elseif ($isPaused) { '已暂停，不自动恢复' } else { '外部会话，仅观察' }
     if (-not $Quiet) { Write-WatchLog "已登记会话 $agentName ($sessionId)：$scope。" }
@@ -877,6 +1013,7 @@ function Get-StateLabel {
     SuspectedStuck = '疑似卡住'
     Complete = '已完成'
     LoopEnded = '循环已结束（不恢复）'
+    ChannelError = '渠道故障'
   }
   if ($labels.ContainsKey($Decision)) { return $labels[$Decision] }
   return $Decision
@@ -884,6 +1021,9 @@ function Get-StateLabel {
 
 function Resolve-ManagedDecision {
   param([string]$Decision, [string]$HookPhase, [string]$ClaudeStatus)
+  # ChannelError 来自本轮刚读的转写尾部，比 manifest 里那份可能陈旧的 hookPhase 新——
+  # 尤其 API 报错回合根本不触发 Hook，phase 还停在报错前的旧值，让它盖掉就永远看不见故障。
+  if ($Decision -eq 'ChannelError') { return $Decision }
   if ($HookPhase -eq 'complete' -and $ClaudeStatus -ne 'busy') { return 'Complete' }
   if ($HookPhase -eq 'needs_user') { return 'NeedsUser' }
   if ($HookPhase -eq 'continuing' -and $Decision -eq 'Waiting') { return 'Working' }
@@ -914,6 +1054,74 @@ function Send-StallNotification {
   } catch {
     # 桌面弹窗不可用（msg.exe 缺失或家庭版限制）时静默降级：watchdog.log 里的 WARN 已是可靠记录。
   }
+}
+
+function Get-ChannelDiagnosis {
+  # 给渠道故障告警补一句「本机当前是什么配置」，省掉用户翻设置。
+  #
+  # 为什么不读 cc-switch.db 的 provider_health（熔断状态本身才是最想要的）：那是 SQLite 文件，
+  # WinPS 5.1 无内置驱动，唯一非侵入读法是外部 sqlite3.exe——本机实测没装（Get-Command 为空），
+  # 硬写就是永远返回 $null 的死代码。settings.json 是纯 JSON、必然可读，取其中确定性的开关事实即可。
+  #
+  # 只读，绝不写：守护器不代用户切档、不清熔断状态（那是系统级变更，需用户确认）。
+  # 文件缺失/被独占/格式变更一律返回 $null——告警本身比这句补充信息重要得多，绝不能因它崩掉。
+  param([string]$SettingsPath = (Join-Path $env:USERPROFILE '.cc-switch\settings.json'))
+  if (-not (Test-Path -LiteralPath $SettingsPath)) { return $null }
+  try {
+    $settings = Get-Content -Raw -LiteralPath $SettingsPath | ConvertFrom-Json
+    $parts = @()
+    $localProxy = $settings.PSObject.Properties['enableLocalProxy']
+    if ($null -ne $localProxy) { $parts += "本地代理=$(if ([bool]$localProxy.Value) { '已开启' } else { '已关闭' })" }
+    $failover = $settings.PSObject.Properties['enableFailoverToggle']
+    if ($null -ne $failover) { $parts += "故障转移开关=$(if ([bool]$failover.Value) { '已开启' } else { '已关闭' })" }
+    $ccsRunning = $null -ne (Get-Process -Name 'CC Switch', 'cc-switch' -ErrorAction SilentlyContinue)
+    $parts += "CC Switch 进程=$(if ($ccsRunning) { '运行中' } else { '未运行' })"
+    if ($parts.Count -eq 0) { return $null }
+    return ($parts -join '；')
+  } catch {
+    return $null
+  }
+}
+
+function Send-ChannelErrorNotification {
+  # 只在**退避重试耗尽后**才叫人：502/503 多为中转站上游短暂抖动，能自愈的不该惊动用户
+  # （实测恢复中位数 218 秒，而用户手动发现要 20 分钟）。走到这里说明重试三次仍未恢复，
+  # 不是短暂抖动，需要人看一眼渠道配置。
+  param([string]$Name, [string]$SessionId, [string]$Class, [string]$Advice, [string]$ErrorText, [int]$Attempts = 0)
+  $diagnosis = Get-ChannelDiagnosis
+  $summary = if ($ErrorText.Length -gt 120) { $ErrorText.Substring(0, 120) + '...' } else { $ErrorText }
+  $retried = if ($Attempts -gt 0) { "已自动重开续跑 $Attempts 次仍未恢复" } else { '该类错误重开也无法解决' }
+  $message = "会话 $Name 渠道故障（分类 $Class），$retried，已停下等你处理。原文：$summary 建议：$Advice"
+  if (-not [string]::IsNullOrWhiteSpace($diagnosis)) { $message += " 本机当前：$diagnosis。" }
+  Write-WatchLog $message 'WARN'
+  try {
+    $short = if ($SessionId.Length -ge 8) { $SessionId.Substring(0, 8) } else { $SessionId }
+    $text = "Claude 守护器：会话 $Name [$short] 渠道故障（$Class）重试无效，请查看 watchdog.log。"
+    Start-Process -FilePath 'msg.exe' -ArgumentList '*', '/TIME:60', $text -WindowStyle Hidden -ErrorAction Stop | Out-Null
+  } catch {
+    # 桌面弹窗不可用时静默降级：watchdog.log 里的 WARN 已是可靠记录。
+  }
+}
+
+function Restart-ChannelErrorSession {
+  # 渠道故障自愈：杀掉旧 claude 进程树 → 同 sessionId --resume 重开，带渠道专用续行 prompt。
+  #
+  # 为什么必须杀进程：报错后 claude 进程仍然活着（只是停在 idle 等人输入），而守护器没有任何
+  # stdin 通道能把「继续」送进一个已在运行的交互窗口。所以「原地续跑」在架构上做不到，
+  # 唯一可行路径就是走既有的 --resume 通道重开——sessionId 不变，上下文完整保留。
+  #
+  # 代价（用户 2026-07-31 明确接受）：重开瞬间若正在窗口里打字，未提交的输入会丢。
+  param($Session)
+  if (-not [bool]$Session.managed) { throw "会话 $($Session.name) 不是受管会话，不支持自动续跑。" }
+  $manifest = Read-ManagedManifest ([string]$Session.sessionId)
+  $skipPermissions = $false
+  if ($null -ne $manifest -and $null -ne $manifest.PSObject.Properties['skipPermissions']) { $skipPermissions = [bool]$manifest.skipPermissions }
+  # 同 sessionId 不能双开，必须先确实杀掉旧进程树（按 pid 链，绝不按窗口标题——见 CLAUDE.md 红线）。
+  $closed = Stop-SessionProcess -ClaudePid ([int](Get-OptionalProperty $Session 'pid' 0))
+  Start-Sleep -Milliseconds 300
+  $childCommand = Get-ManagedChildCommand -Cwd ([string]$Session.cwd) -SessionId ([string]$Session.sessionId) -SettingsPath (Ensure-ManagedSettings) -DisplayName ([string]$Session.name) -SkipPermissions $skipPermissions -Prompt $ManagedChannelRetryPrompt -IsResume $true
+  Start-ManagedConsole -ChildCommand $childCommand | Out-Null
+  return $closed
 }
 
 function Invoke-WatchCycle {
@@ -973,6 +1181,7 @@ function Invoke-WatchCycle {
     $noProgressSeconds = 0
     $claudeStatus = ''
     $hasTranscript = $true
+    $tailError = $null
     if ($isLive) {
       $agent = $agentMap[$sessionId]
       $session.pid = [int](Get-OptionalProperty $agent 'pid' $session.pid)
@@ -991,6 +1200,8 @@ function Invoke-WatchCycle {
       }
       if (-not [string]::IsNullOrWhiteSpace([string]$session.transcriptPath) -and (Test-Path -LiteralPath $session.transcriptPath)) {
         $noProgressSeconds = ($now - (Get-Item -LiteralPath $session.transcriptPath).LastWriteTime).TotalSeconds
+        # 只在非 busy 时扫尾部：busy 说明新回合已在跑，旧报错无意义，且省掉每 5 秒一次的读盘。
+        if ($claudeStatus -ne 'busy') { $tailError = Get-TranscriptTailError -TranscriptPath ([string]$session.transcriptPath) }
       }
     } else {
       $hasChild = Test-DescendantAlive -ParentPid ([int]$session.pid) -Processes $processes
@@ -1009,7 +1220,8 @@ function Invoke-WatchCycle {
       }
     }
 
-    $decision = Get-WatchDecision -IsLive $isLive -ClaudeStatus $claudeStatus -HasLoop $hasLoop -HasChild $hasChild -AbsentSeconds $absentSeconds -AutoResume ([bool]$session.autoResume) -Attempts ([int]$session.resumeAttempts) -MaxAttempts ([int]$State.maxAttempts) -NoProgressSeconds $noProgressSeconds -StallSeconds ([int]$State.stallMinutes * 60) -HasTranscript $hasTranscript
+    $hasApiError = $null -ne $tailError -and [bool]$tailError.isError
+    $decision = Get-WatchDecision -IsLive $isLive -ClaudeStatus $claudeStatus -HasLoop $hasLoop -HasChild $hasChild -AbsentSeconds $absentSeconds -AutoResume ([bool]$session.autoResume) -Attempts ([int]$session.resumeAttempts) -MaxAttempts ([int]$State.maxAttempts) -NoProgressSeconds $noProgressSeconds -StallSeconds ([int]$State.stallMinutes * 60) -HasTranscript $hasTranscript -HasApiError $hasApiError
     # 「无转写不可恢复」是个静默终态，日志里必须写明原因，否则用户只看到 NeedsUser 无从判断该做什么。
     if ($decision -eq 'NeedsUser' -and -not $hasTranscript -and [bool]$session.autoResume -and [string]$session.lastDecision -ne 'NeedsUser') {
       Write-WatchLog "会话 $($session.name)（$sessionId）从未产生转写文件，无法 --resume 恢复（原因：该会话没跑过任何一个回合就退出了）。请在原目录手动开新会话，本条不再尝试恢复。" 'WARN'
@@ -1036,6 +1248,73 @@ function Invoke-WatchCycle {
       $session.stallNotifiedAt = $null
       $session.stallSeconds = 0
       Write-WatchLog "会话 $($session.name) 已恢复进展（此前疑似卡住）。"
+    }
+
+    if ($decision -eq 'ChannelError') {
+      $session.apiErrorClass = [string]$tailError.class
+      if ([string]::IsNullOrWhiteSpace([string](Get-OptionalProperty $session 'channelErrorSince' ''))) {
+        $session.channelErrorSince = $now.ToString('o')
+      }
+      # PromptTooLong 不是渠道故障，重开也一样超限，只会白烧三次配额——直接叫人。
+      $retryable = [string]$tailError.class -ne 'PromptTooLong'
+      $plan = if ($retryable) {
+        Get-ChannelRetryPlan -Attempts ([int](Get-OptionalProperty $session 'channelRetryAttempts' 0)) -ErrorSince ([string](Get-OptionalProperty $session 'channelErrorSince' '')) -Now $now
+      } else {
+        [pscustomobject]@{ action='giveup'; waitSeconds=0; attempt=0 }
+      }
+
+      if ($plan.action -eq 'retry') {
+        if ($WhatIfOnly) {
+          Write-WatchLog "Dry Run：会话 $($session.name) 渠道故障（$($tailError.class)），本应第 $($plan.attempt) 次自动续跑，未执行。" 'WARN'
+          $session.channelRetryAttempts = [int]$plan.attempt
+          $session.channelRetryAt = $now.ToString('o')
+          $session.channelErrorSince = $now.ToString('o')
+        } else {
+          try {
+            Restart-ChannelErrorSession -Session $session | Out-Null
+            $session.channelRetryAttempts = [int]$plan.attempt
+            $session.channelRetryAt = $now.ToString('o')
+            # 重置退避基准，让下一个（更长的）窗口从这次重试起算。
+            $session.channelErrorSince = $now.ToString('o')
+            # 重开后进程会短暂离开 agents 列表，重置 absentSince 让 90s Grace 重新计时，
+            # 免得崩溃恢复逻辑抢在新窗口注册前又拉起第二个终端。
+            $session.absentSince = $null
+            Write-WatchLog "会话 $($session.name) 渠道故障（$($tailError.class)），已自动重开会话续跑（第 $($plan.attempt)/3 次）。" 'WARN'
+          } catch {
+            $session.channelRetryAttempts = [int]$plan.attempt
+            $session.channelRetryAt = $now.ToString('o')
+            $session.channelErrorSince = $now.ToString('o')
+            Write-WatchLog "会话 $($session.name) 自动续跑失败（第 $($plan.attempt) 次）：$($_.Exception.Message)" 'ERROR'
+          }
+        }
+      } elseif ($plan.action -eq 'wait') {
+        # 等待期只在首次进入故障态时说一句，之后靠 600s 闸门复提，不每 5 秒刷屏。
+        if (Test-ShouldNotifyStall -LastNotifiedAt ([string](Get-OptionalProperty $session 'apiErrorNotifiedAt' '')) -Now $now) {
+          Write-WatchLog "会话 $($session.name) 检出渠道故障（$($tailError.class)），$($plan.waitSeconds) 秒后自动重开续跑。$($tailError.advice)" 'WARN'
+          $session.apiErrorNotifiedAt = $now.ToString('o')
+        }
+      } else {
+        # 退避预算耗尽：不是短暂抖动，继续重试只是空转，转 NeedsUser 并给出处置建议。
+        $decision = 'NeedsUser'
+        if (Test-ShouldNotifyStall -LastNotifiedAt ([string](Get-OptionalProperty $session 'apiErrorNotifiedAt' '')) -Now $now) {
+          if ($WhatIfOnly) {
+            Write-WatchLog "Dry Run：会话 $($session.name) 渠道故障重试已耗尽（$($tailError.class)），未发送通知。建议：$($tailError.advice)" 'WARN'
+          } else {
+            Send-ChannelErrorNotification -Name ([string]$session.name) -SessionId $sessionId -Class ([string]$tailError.class) -Advice ([string]$tailError.advice) -ErrorText ([string]$tailError.text) -Attempts ([int](Get-OptionalProperty $session 'channelRetryAttempts' 0))
+          }
+          $session.apiErrorNotifiedAt = $now.ToString('o')
+        }
+      }
+    } elseif (-not [string]::IsNullOrWhiteSpace([string](Get-OptionalProperty $session 'channelErrorSince' ''))) {
+      # 渠道恢复：清空全部故障计数，下次再出故障重新享有完整的 3 次退避预算。
+      $recoveredIn = [int]($now - [datetime]::Parse([string]$session.channelErrorSince)).TotalSeconds
+      $attempts = [int](Get-OptionalProperty $session 'channelRetryAttempts' 0)
+      $session.apiErrorNotifiedAt = $null
+      $session.apiErrorClass = ''
+      $session.channelRetryAttempts = 0
+      $session.channelRetryAt = $null
+      $session.channelErrorSince = $null
+      Write-WatchLog "会话 $($session.name) 已走出渠道故障（历时 $recoveredIn 秒，自动重开 $attempts 次）。"
     }
 
     if ($decision -eq 'Resume') {
@@ -1102,7 +1381,20 @@ if ($SelfTest) {
     # 有转写则恢复行为不变（回归保护：新参数默认值不能让正常恢复失效）。
     @{ Args = @{ IsLive=$false; AutoResume=$true; AbsentSeconds=120; HasTranscript=$true }; Expected='Resume' },
     # 无转写也要先走满 Grace：刚启动的会话转写可能还没落盘，不能秒判不可恢复。
-    @{ Args = @{ IsLive=$false; AutoResume=$true; AbsentSeconds=30; HasTranscript=$false }; Expected='Grace' }
+    @{ Args = @{ IsLive=$false; AutoResume=$true; AbsentSeconds=30; HasTranscript=$false }; Expected='Grace' },
+    # 2026-07-31：API 报错回合不触发 Stop Hook，进程还活着、status 转 idle，此前一律被判成
+    # 「等待输入」而完全静默（实测 07-30 十次 502/503 全落这里）。现在必须判成 ChannelError。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasApiError=$true }; Expected='ChannelError' },
+    # busy 优先：新回合已在跑说明渠道这一刻是通的，转写尾部那条旧报错不该再告警。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='busy'; HasApiError=$true }; Expected='Working' },
+    # 卡住检测优先于渠道故障：busy 且长期无进展是另一类问题，别被旧报错盖掉。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='busy'; HasApiError=$true; NoProgressSeconds=1300; StallSeconds=1200 }; Expected='SuspectedStuck' },
+    # 无报错时行为不变（回归保护：新参数默认值不能改变既有决策）。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasApiError=$false }; Expected='Waiting' },
+    # loop 会话报错同样要告警——ScheduledSleep 会把故障伪装成正常休眠。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasLoop=$true; HasApiError=$true }; Expected='ChannelError' },
+    # 进程已退出的分支不受影响：那条路走恢复逻辑，不看转写尾部。
+    @{ Args = @{ IsLive=$false; AutoResume=$true; AbsentSeconds=120; HasApiError=$true }; Expected='Resume' }
   )
   $passed = 0
   foreach ($case in $cases) {
@@ -1126,6 +1418,104 @@ if ($SelfTest) {
   if ((Resolve-ManagedDecision -Decision 'Resume' -HookPhase 'complete' -ClaudeStatus '') -ne 'Complete') { throw 'completed managed session must not resume' }
   if ((Resolve-ManagedDecision -Decision 'Working' -HookPhase 'complete' -ClaudeStatus 'busy') -ne 'Working') { throw 'a new busy turn must not inherit stale completion' }
   if ((Resolve-ManagedDecision -Decision 'Resume' -HookPhase 'working' -ClaudeStatus '') -ne 'Resume') { throw 'a session crashed mid-task (phase=working) must resume' }
+  # API 报错回合不触发 Hook，manifest 里的 phase 停在报错前的旧值。若让 complete/needs_user
+  # 盖掉本轮刚读出的 ChannelError，渠道故障就又变回静默——这正是修复前的病灶。
+  if ((Resolve-ManagedDecision -Decision 'ChannelError' -HookPhase 'complete' -ClaudeStatus 'idle') -ne 'ChannelError') { throw 'stale hook phase must not mask a freshly detected channel error' }
+  if ((Resolve-ManagedDecision -Decision 'ChannelError' -HookPhase 'needs_user' -ClaudeStatus 'idle') -ne 'ChannelError') { throw 'stale needs_user must not mask a freshly detected channel error' }
+  $passed++
+
+  # 报错分类：两类目标故障必须各自命中专属建议，不能被通用 5xx 规则吃掉。
+  $classCases = @(
+    @{ Text='API Error: 502 请求转发失败: TLS handshake failed: tls handshake eof.'; Expected='TlsHandshake' },
+    @{ Text='API Error: 503 所有供应商已熔断，无可用渠道.'; Expected='AllProvidersTripped' },
+    @{ Text='API Error: 503 No available accounts: no available'; Expected='NoAccounts' },
+    @{ Text='API Error: Request rejected (429) - Service Unavailable'; Expected='RateLimited' },
+    @{ Text='API Error: Unable to connect to API (ECONNRESET)'; Expected='ConnectionLost' },
+    @{ Text='Prompt is too long'; Expected='PromptTooLong' },
+    @{ Text='API Error: 524 gateway timeout'; Expected='Upstream5xx' },
+    @{ Text='API Error: something entirely new'; Expected='Unknown' }
+  )
+  foreach ($classCase in $classCases) {
+    $classified = Get-ApiErrorClass -Text $classCase.Text
+    if ([string]$classified.class -ne $classCase.Expected) { throw "Expected class $($classCase.Expected), got $($classified.class)" }
+    if ([string]::IsNullOrWhiteSpace([string]$classified.advice)) { throw "class $($classCase.Expected) must carry actionable advice" }
+    $passed++
+  }
+
+  # 尾部扫描：用真实转写结构造样本，验证「以报错收尾」与「正常收尾」都判对。
+  # 关键点是报错条目之前那条 tool_result 不能被当成最后一轮对话（会把故障判成正常）。
+  $tailProbe = Join-Path $env:TEMP "watchdog-tail-$PID.jsonl"
+  try {
+    $errorLines = @(
+      '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash"}]}}',
+      '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}',
+      '{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 502 请求转发失败: TLS handshake failed: tls handshake eof."}]}}',
+      '{"type":"system","content":"noise"}'
+    )
+    Set-Content -LiteralPath $tailProbe -Value $errorLines -Encoding UTF8
+    $tailResult = Get-TranscriptTailError -TranscriptPath $tailProbe
+    if (-not [bool]$tailResult.isError) { throw 'tail scan missed a transcript ending in an API error' }
+    if ([string]$tailResult.class -ne 'TlsHandshake') { throw "tail scan classified wrongly: $($tailResult.class)" }
+    $passed++
+
+    $okLines = $errorLines[0..1] + @('{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}')
+    Set-Content -LiteralPath $tailProbe -Value $okLines -Encoding UTF8
+    $tailOk = Get-TranscriptTailError -TranscriptPath $tailProbe
+    if ([bool]$tailOk.isError) { throw 'tail scan falsely flagged a healthy transcript' }
+    $passed++
+
+    # 报错之后又跑了新回合＝渠道已恢复，不能还报故障（否则告警永远清不掉）。
+    $recoveredLines = $errorLines + @('{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"recovered"}]}}')
+    Set-Content -LiteralPath $tailProbe -Value $recoveredLines -Encoding UTF8
+    $tailRecovered = Get-TranscriptTailError -TranscriptPath $tailProbe
+    if ([bool]$tailRecovered.isError) { throw 'tail scan must clear once a later turn succeeds' }
+    $passed++
+  } finally {
+    Remove-Item -LiteralPath $tailProbe -ErrorAction SilentlyContinue
+  }
+  # 转写不存在/路径为空一律安全返回，绝不能让守护循环崩。
+  if ([bool](Get-TranscriptTailError -TranscriptPath '').isError) { throw 'empty transcript path must be safe' }
+  if ([bool](Get-TranscriptTailError -TranscriptPath (Join-Path $env:TEMP 'watchdog-no-such-file.jsonl')).isError) { throw 'missing transcript must be safe' }
+  $passed++
+  # CC Switch 探针只读且必须容错：文件不存在时返回 $null 而不是抛异常。
+  if ($null -ne (Get-ChannelDiagnosis -SettingsPath (Join-Path $env:TEMP 'watchdog-no-such.json'))) { throw 'channel diagnosis must return null when settings are absent' }
+  $passed++
+
+  # 渠道故障退避重试：502/503 是中转站上游短暂抖动（实测恢复中位数 218s），
+  # 应当自愈续跑而不是停下等人（用户手动发现的实测中位延迟约 20 分钟）。
+  $retryNow = Get-Date
+  # 首次进入故障态先等一个退避窗口：报错当下上游多半还没缓过来，立刻重开会撞同一个故障。
+  $firstPlan = Get-ChannelRetryPlan -Attempts 0 -ErrorSince '' -Now $retryNow
+  if ($firstPlan.action -ne 'wait') { throw "first channel error must wait out a backoff window, got $($firstPlan.action)" }
+  if ([int]$firstPlan.waitSeconds -ne 60) { throw "first backoff should be 60s, got $($firstPlan.waitSeconds)" }
+  # 退避窗口未到不重试。
+  $tooSoon = Get-ChannelRetryPlan -Attempts 0 -ErrorSince $retryNow.AddSeconds(-30).ToString('o') -Now $retryNow
+  if ($tooSoon.action -ne 'wait') { throw 'must not retry before the backoff window elapses' }
+  # 窗口到了就重试，attempt 递增。
+  $due = Get-ChannelRetryPlan -Attempts 0 -ErrorSince $retryNow.AddSeconds(-90).ToString('o') -Now $retryNow
+  if ($due.action -ne 'retry' -or [int]$due.attempt -ne 1) { throw "backoff elapsed must trigger retry #1, got $($due.action)/$($due.attempt)" }
+  # 退避递增 1/3/7 分钟，覆盖实测 p75（844s）。
+  if ([int](Get-ChannelRetryPlan -Attempts 1 -ErrorSince '' -Now $retryNow).waitSeconds -ne 180) { throw 'second backoff should be 180s' }
+  if ([int](Get-ChannelRetryPlan -Attempts 2 -ErrorSince '' -Now $retryNow).waitSeconds -ne 420) { throw 'third backoff should be 420s' }
+  # 三次耗尽转 giveup（交由主循环翻成 NeedsUser 叫人），不无限重试空转。
+  $exhausted = Get-ChannelRetryPlan -Attempts 3 -ErrorSince $retryNow.AddSeconds(-9999).ToString('o') -Now $retryNow
+  if ($exhausted.action -ne 'giveup') { throw "after 3 attempts must give up and escalate, got $($exhausted.action)" }
+  # 时间戳损坏不能让守护循环崩，退化成等待。
+  if ((Get-ChannelRetryPlan -Attempts 0 -ErrorSince 'not-a-date' -Now $retryNow).action -ne 'wait') { throw 'a corrupt timestamp must degrade to wait, not throw' }
+  # 回归防线：整条时序必须真的走到 3 次重试再放弃。计时基准若错用「上次重试时刻」，
+  # 首轮那个字段永远为空 → 每轮重判「首次」→ 永远停在 wait，一次都不重试（2026-07-31 实际踩到）。
+  $simSince = $retryNow.ToString('o')
+  $simAttempts = 0
+  $simRetries = 0
+  $simGaveUp = $false
+  foreach ($elapsedMin in 1..40) {
+    $simNow = $retryNow.AddMinutes($elapsedMin)
+    $simPlan = Get-ChannelRetryPlan -Attempts $simAttempts -ErrorSince $simSince -Now $simNow
+    if ($simPlan.action -eq 'retry') { $simAttempts = [int]$simPlan.attempt; $simSince = $simNow.ToString('o'); $simRetries++ }
+    elseif ($simPlan.action -eq 'giveup') { $simGaveUp = $true; break }
+  }
+  if ($simRetries -ne 3) { throw "the backoff timeline must fire exactly 3 retries, fired $simRetries" }
+  if (-not $simGaveUp) { throw 'the backoff timeline must eventually give up and escalate to the user' }
   $passed++
 
   $externalSessionId = [guid]::NewGuid().ToString()
@@ -1181,6 +1571,16 @@ if ($SelfTest) {
   if ($resumeCommand -notmatch '<watchdog-blocked>') { throw 'resume prompt must spell out the literal blocked marker (ISSUES #3)' }
   if ($resumeCommand -notmatch '历史工具结果') { throw 'resume prompt must tell the executor to ignore stale replayed tool_results and re-verify (ISSUES #2)' }
   if (@($resumeCommand -split "`n" | Where-Object { $_ -match '--resume' }).Count -lt 2) { throw 'managed resume must reopen an interactive window after the headless phase' }
+  $passed++
+
+  # 渠道故障续跑 prompt 走同一条两段式 --resume 通道，标记必须与另两处逐字一致（CLAUDE.md 红线）。
+  $channelCommand = Get-ManagedChildCommand -Cwd 'C:\demo' -SessionId 'sid-channel' -SettingsPath 'C:\settings.json' -DisplayName 'demo' -SkipPermissions $false -Prompt $ManagedChannelRetryPrompt -IsResume $true
+  if ($channelCommand -notmatch '-p --resume') { throw 'channel retry must run the continuation headless first' }
+  if ($channelCommand -notmatch '<watchdog-complete/>') { throw 'channel retry prompt must spell out the literal completion marker (ISSUES #3)' }
+  if ($channelCommand -notmatch '<watchdog-blocked>') { throw 'channel retry prompt must spell out the literal blocked marker (ISSUES #3)' }
+  if ($channelCommand -notmatch '历史工具结果') { throw 'channel retry prompt must tell the executor to re-verify state (ISSUES #2)' }
+  # 必须明说「那条报错不是任务内容」，否则执行方会把 API Error 文本当成任务的一部分去分析。
+  if ($channelCommand -notmatch '不是任务内容') { throw 'channel retry prompt must tell the executor the API error is not part of the task' }
   $passed++
 
   $launchWithTask = Get-ManagedChildCommand -Cwd 'C:\demo' -SessionId 'sid-task' -SettingsPath 'C:\settings.json' -DisplayName 'demo' -Prompt '执行任务'

@@ -12,6 +12,20 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ManagedStateRoot = Join-Path $Root 'managed-state'
 $HookLogPath = Join-Path $Root 'watchdog.log'
 
+function Get-HookApiErrorAdvice {
+  # 与 ClaudeWatchdog.ps1 的 Get-ApiErrorClass 同一套分类，但**有意各存一份**：
+  # 两个脚本各自独立运行（Hook 由 claude 直接拉起，不经守护器），跨文件 dot-source
+  # 会让 Hook 依赖守护器脚本存在且可解析，任何一方出问题就双双失效。
+  # 注意：Hook 在 API 报错回合基本不会被调用（2026-07-31 实测，主检测在 Watchdog 侧），
+  # 这里只覆盖「Hook 确实被调用了且转写里最后是报错」的少数情况。
+  param([string]$Text)
+  if ($Text -match 'TLS handshake failed|tls handshake eof') { return 'TLS 握手失败，多为转发代理未走 Clash 被 GFW reset；检查 CC Switch 全局出站代理是否为 http://127.0.0.1:7897' }
+  if ($Text -match '所有供应商已熔断|无可用渠道') { return '本地熔断器拒绝请求（请求未发出），等 30 秒冷却；持续亮红需清 provider_health 并重启 CC Switch' }
+  if ($Text -match 'No available accounts') { return '站方账号池为空，多为模型 id 带 [1M] 但站方未开 1M 池，换裸 id 或换档' }
+  if ($Text -match '429|Request rejected') { return '撞上游限速，停止重试并间隔 20 秒以上' }
+  return ''
+}
+
 function Get-ManagedHookDecision {
   param(
     [string]$Text,
@@ -22,7 +36,8 @@ function Get-ManagedHookDecision {
     [double]$MaxHours = 2,
     [int]$EmptyTurns = 0,
     [bool]$IsApiError = $false,
-    [int]$MaxEmptyTurns = 2
+    [int]$MaxEmptyTurns = 2,
+    [string]$ErrorText = ''
   )
 
   $hasOutput = (-not $IsApiError) -and (-not [string]::IsNullOrWhiteSpace($Text))
@@ -36,7 +51,11 @@ function Get-ManagedHookDecision {
   # 回合结束却没有任何有效助手输出，通常是接口/渠道故障（对齐用户 SOP：连续报错 2 次即停，不空转重试）。
   $nextEmptyTurns = if ($hasOutput) { 0 } else { $EmptyTurns + 1 }
   if ($nextEmptyTurns -ge $MaxEmptyTurns) {
-    return [pscustomobject]@{ action='allow'; phase='needs_user'; reason="连续 $nextEmptyTurns 个回合没有有效助手输出，疑似接口或渠道故障，已暂停自动续行"; nextIterations=$Iterations; nextEmptyTurns=$nextEmptyTurns }
+    $reason = "连续 $nextEmptyTurns 个回合没有有效助手输出，疑似接口或渠道故障，已暂停自动续行"
+    # 带上分类建议，用户看日志就知道该动哪里，不用再自己判断是代理问题还是熔断问题。
+    $advice = Get-HookApiErrorAdvice -Text $ErrorText
+    if (-not [string]::IsNullOrWhiteSpace($advice)) { $reason += "。建议：$advice" }
+    return [pscustomobject]@{ action='allow'; phase='needs_user'; reason=$reason; nextIterations=$Iterations; nextEmptyTurns=$nextEmptyTurns }
   }
 
   $nextIterations = $Iterations + 1
@@ -56,7 +75,7 @@ function Get-ManagedHookDecision {
 
 function Get-LastAssistantOutcome {
   param([string]$TranscriptPath)
-  $outcome = [pscustomobject]@{ text=''; isApiError=$false }
+  $outcome = [pscustomobject]@{ text=''; isApiError=$false; errorText='' }
   if (-not (Test-Path -LiteralPath $TranscriptPath)) { return $outcome }
   $lines = @(Get-Content -LiteralPath $TranscriptPath)
   $lastHumanIndex = -1
@@ -83,7 +102,7 @@ function Get-LastAssistantOutcome {
       foreach ($block in @($entry.message.content)) {
         if ([string]$block.type -ne 'text' -or [string]::IsNullOrWhiteSpace([string]$block.text)) { continue }
         if (-not $entryIsError -and [string]$block.text -match '^\s*API Error:') { $entryIsError = $true }
-        if ($entryIsError) { continue }
+        if ($entryIsError) { $outcome.errorText = [string]$block.text; continue }
         $outcome.text = [string]$block.text
         $outcome.isApiError = $false
       }
@@ -183,7 +202,7 @@ function Invoke-ManagedStopHook {
     $state.startedAt = (Get-Date).ToString('o')
   }
   $outcome = Get-LastAssistantOutcome $transcriptPath
-  $decision = Get-ManagedHookDecision -Text ([string]$outcome.text) -Iterations ([int]$state.iterations) -StartedAt ([datetime]::Parse([string]$state.startedAt)) -EmptyTurns ([int]$state.emptyTurns) -IsApiError ([bool]$outcome.isApiError)
+  $decision = Get-ManagedHookDecision -Text ([string]$outcome.text) -Iterations ([int]$state.iterations) -StartedAt ([datetime]::Parse([string]$state.startedAt)) -EmptyTurns ([int]$state.emptyTurns) -IsApiError ([bool]$outcome.isApiError) -ErrorText ([string]$outcome.errorText)
   $state.iterations = [int]$decision.nextIterations
   $state.emptyTurns = [int]$decision.nextEmptyTurns
   $state.phase = [string]$decision.phase

@@ -34,6 +34,21 @@ foreach ($case in $cases) {
   if ($case.ContainsKey('ExpectNextEmpty')) { Assert-Equal $decision.nextEmptyTurns $case.ExpectNextEmpty "$($case.Name) nextEmptyTurns" }
 }
 
+# 报错分类：needs_user 的 reason 必须带上可直接照做的建议，否则用户只看到「疑似渠道故障」，
+# 还得自己判断是代理问题还是熔断问题（两者处置完全不同）。
+$adviceCases = @(
+  @{ Name='tls'; Text='API Error: 502 请求转发失败: TLS handshake failed: tls handshake eof.'; Expect='7897' },
+  @{ Name='tripped'; Text='API Error: 503 所有供应商已熔断，无可用渠道.'; Expect='熔断' }
+)
+foreach ($adviceCase in $adviceCases) {
+  $decision = Get-ManagedHookDecision -Text '' -Iterations 1 -StartedAt $now -Now $now -EmptyTurns 1 -IsApiError $true -ErrorText $adviceCase.Text
+  Assert-Equal $decision.phase 'needs_user' "$($adviceCase.Name) phase"
+  if ([string]$decision.reason -notmatch [regex]::Escape($adviceCase.Expect)) { throw "$($adviceCase.Name) reason should carry actionable advice, got: $($decision.reason)" }
+}
+# 无报错原文时不能凭空编建议，reason 保持原样。
+$plainDecision = Get-ManagedHookDecision -Text '' -Iterations 1 -StartedAt $now -Now $now -EmptyTurns 1 -IsApiError $true
+if ([string]$plainDecision.reason -match '建议：') { throw 'no advice should be fabricated when the error text is unknown' }
+
 $testRoot = Join-Path $env:TEMP "claude-watchdog-hook-test-$PID"
 New-Item -Path $testRoot -ItemType Directory -Force | Out-Null
 $sessionId = [guid]::NewGuid().ToString()
