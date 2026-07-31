@@ -22,7 +22,7 @@ WinPS 5.1 下 `& $exe ... 2>&1` 会把 stderr 每行包成 ErrorRecord 塞进 st
 上一条让 UI 在等待期保持可响应，反而放大并发面：等待期能点第二个按钮触发第二个 hidden powershell 同时写 `watchdog-state.json`（last-writer-wins 丢 session）。`Invoke-UiAction` 期间必须禁用**全部**动作按钮，不是只禁当前那个。
 
 ### 启动/恢复必须两段式
-v2.1.216 起，交互模式带 positional prompt 会进畸形路径（不写转写、不注册 agents，Stop Hook 空输出误判渠道故障）。带任务启动和崩溃恢复都要：先 `-p` 无头跑完（Stop Hook 在 `-p` 内照常逼完成），同一窗口再 `--resume` 转交互常驻。不许改回「交互 + positional prompt」。
+交互模式带 positional prompt 会进畸形路径（不写转写、不注册 agents，Stop Hook 空输出误判渠道故障）。带任务启动和崩溃恢复都要：先 `-p` 无头跑完（Stop Hook 在 `-p` 内照常逼完成），同一窗口再 `--resume` 转交互常驻。不许改回「交互 + positional prompt」。
 
 ### 产可见窗口必须用 `WScript.Shell.Run(..,1,..)`
 面板/守护器跑在隐藏 powershell 里，`cmd /c start` 与 `Start-Process` 会把 `SW_HIDE` 传染给新控制台（MainWindowHandle=0）。只有 `WScript.Shell.Run` 第二参数强制 `SW_SHOWNORMAL` 能从隐藏上下文弹出真实窗口。
@@ -43,10 +43,10 @@ Stop Hook 只认两个字面正则（`ManagedStopHook.ps1`）：完成 `<watchdo
 `ClaudeGuard.ps1` 的按钮被布局测试硬断言（`tests/ClaudeGuard.Layout.Tests.ps1` 里的 `visibleButtons -ne N`）。加/删一个按钮要同步：① 加进 `$script:ActionButtons`（否则 busy 期不禁用，并发写 `watchdog-state.json` 丢 session）；② 加进 `Get-LayoutReport` 的两个按钮数组；③ 改布局测试的 `visibleButtons` 期望值。缺任一处，要么并发丢 session，要么布局测试失败。
 
 ### 结束会话按 pid 链杀 claude 进程树，绝不按窗口标题杀进程
-Win11 默认终端是 Windows Terminal：**单 WT 进程承载用户所有终端窗口**，按标题匹配到再 `Stop-Process` 杀中的是 WT 本体＝团灭用户全部终端（2026-07-26 实测）；且 `Process.MainWindowTitle` 只反映活动窗口，匹配本身时灵时不灵。统一走 `Get-SessionKillPlan`（纯函数：根 pid 进程名必须像 claude 才放行——防 pid 复用误杀；子孙树绝不含 WindowsTerminal/explorer）→ `Stop-SessionProcess -ClaudePid`。杀掉 claude 树后宿主 powershell 从 `&` 返回、走到 `exit 0`，窗口（含 WT 窗格）自行干净关闭——不需要也不允许碰任何终端宿主进程。
+Win11 默认终端是 Windows Terminal：**单 WT 进程承载用户所有终端窗口**，按标题匹配到再 `Stop-Process` 杀中的是 WT 本体＝团灭用户全部终端；且 `Process.MainWindowTitle` 只反映活动窗口，匹配本身时灵时不灵。统一走 `Get-SessionKillPlan`（纯函数：根 pid 进程名必须像 claude 才放行——防 pid 复用误杀；子孙树绝不含 WindowsTerminal/explorer）→ `Stop-SessionProcess -ClaudePid`。杀掉 claude 树后宿主 powershell 从 `&` 返回、走到 `exit 0`，窗口（含 WT 窗格）自行干净关闭——不需要也不允许碰任何终端宿主进程。
 
 ### 受管子命令必须注入 `CLAUDE_CODE_DISABLE_TERMINAL_TITLE='1'` 且以 `exit 0` 收尾
-claude 运行时持续改写终端标题（实测变成 `claude` / `⠂ Claude Code`），宿主设置的 `[短码]` 标题活不过 claude 启动——面板「聚焦窗口」按短码找窗口就永远落空。注入该变量后短码持久。窗口收尾必须 `exit 0` 而非透传 `$LASTEXITCODE`：WT 窗格 `closeOnExit=graceful` 只在退出码 0 时自关，被杀/崩溃的 claude 非零退出会留一地死窗格。两段式启动里无头阶段与交互阶段之间必须有 `if ($LASTEXITCODE -ne 0) { exit 0 }` 守卫——无头阶段被 `Stop-SessionProcess` 杀掉后，绝不能掉进交互 `--resume` 把刚关闭的会话复活成无人守护的僵尸窗口。
+claude 运行时持续改写终端标题，宿主设置的 `[短码]` 标题活不过 claude 启动——面板「聚焦窗口」按短码找窗口就永远落空。注入该变量后短码持久。窗口收尾必须 `exit 0` 而非透传 `$LASTEXITCODE`：WT 窗格 `closeOnExit=graceful` 只在退出码 0 时自关，被杀/崩溃的 claude 非零退出会留一地死窗格。两段式启动里无头阶段与交互阶段之间必须有 `if ($LASTEXITCODE -ne 0) { exit 0 }` 守卫——无头阶段被 `Stop-SessionProcess` 杀掉后，绝不能掉进交互 `--resume` 把刚关闭的会话复活成无人守护的僵尸窗口。
 
 ### 面板找窗口用 EnumWindows 按 HWND 枚举标题
 `Get-Process` + `MainWindowTitle` 在 WT 下不可靠（单进程多窗口，进程级标题只反映其一）。`ClaudeGuard.ps1` 的 `Focus-SessionWindow` 走 `FindTopLevelWindowByTitleSubstring`（EnumWindows P/Invoke）。匹配子串仍是字面 `.Contains("[短码]")`，不用 `-like`（`[]` 是通配符字符类会错配）。
@@ -55,9 +55,9 @@ claude 运行时持续改写终端标题（实测变成 `claude` / `⠂ Claude C
 `--dangerously-skip-permissions` 只免掉「默认要问」的，**免不掉用户显式写的 `ask` 规则**。`ask` 是权威的，`--settings` 是叠加语义（只能加不能减），连 `PreToolUse` 返回 `permissionDecision: allow` 都压不过（钩子确实触发、确实返回 allow，命令照样被拒）。实验矩阵见 `docs/ISSUES.md` #5。**别再尝试从守护器侧绕开**——想真无人值守，只能改用户全局 `ask` 列表，那是用户的安全取舍，不由守护器代劳。守护器能做的是卡住时告警（见下）。
 
 ### Harness 有独立的连续 block 封顶（默认 9），必须靠环境变量抬高
-Claude Code 自己数「Stop Hook 连续 block 了几次」，默认第 9 次就强制结束回合并打印 `A hook blocked the turn from ending 9 consecutive times`。这个计数器**和 Hook 自己的 `iterations` 不是一回事**：harness 计数器在「任一回合正常结束（没被 block）」时归零，Hook 的 `iterations` 只在 phase 变成 complete/needs_user/idle 或新 prompt 提交时归零。所以 Hook 的 20 次预算在默认封顶下根本走不满——实测 lks-dd 的 `iterations` 能爬到 16，但每段连续 block 最多 9 次就被 harness 掐断一次。
+Claude Code 自己数「Stop Hook 连续 block 了几次」，默认第 9 次就强制结束回合并打印 `A hook blocked the turn from ending 9 consecutive times`。这个计数器**和 Hook 自己的 `iterations` 不是一回事**：harness 计数器在「任一回合正常结束（没被 block）」时归零，Hook 的 `iterations` 只在 phase 变成 complete/needs_user/idle 或新 prompt 提交时归零。
 
-修法是启动子命令里注入 `$env:CLAUDE_CODE_STOP_HOOK_BLOCK_CAP='25'`（实测 `CAP=15` → 钩子被调 16 次＝1 次初判 + 15 次 block，确认可抬）。**这个值必须大于 Hook 的 `MaxIterations`（20）**，否则「何时停」的决定权在 harness 而不在我们的 Hook，20 次/2h 的设计上限就成了空话。改 `MaxIterations` 时同步抬这个数。
+修法是启动子命令里注入 `$env:CLAUDE_CODE_STOP_HOOK_BLOCK_CAP='25'`。**这个值必须大于 Hook 的 `MaxIterations`（20）**，否则「何时停」的决定权在 harness 而不在我们的 Hook，20 次/2h 的设计上限就成了空话。改 `MaxIterations` 时同步抬这个数。
 
 不要改成「读 `stop_hook_active` 就放行」——那是 harness 给「防死循环」场景的建议，我们的 Hook 本来就有 20 次/2h/空回合三重上限，读它等于第 2 次续行就投降，续行功能直接废掉。
 
@@ -70,9 +70,9 @@ Claude Code 自己数「Stop Hook 连续 block 了几次」，默认第 9 次就
 - **`Resolve-ManagedDecision` 必须让 ChannelError 短路返回**：报错不触发 Hook，manifest 的 `phase` 停在旧值，被 `complete`/`needs_user` 盖掉就又静默。
 - **只扫尾部且只在非 busy 时扫**：受管转写可达 1.4 MB+，每 5 秒全读会拖垮老机器。
 
-### 渠道故障退避重试自愈（用户 2026-07-31 裁决，不是只告警）
+### 渠道故障退避重试自愈（不是只告警）
 502/503 是中转站上游短暂抖动，能自愈的不该停下等人。`ChannelError` 是可自愈状态：`Get-ChannelRetryPlan` 退避 **1/3/7 分钟**，最多自动重开 **3 次**，耗尽转 `NeedsUser` 叫人（与该设计取值依据均见 `docs/ISSUES.md` #11）。关键规则：
-- **退避计时基准 = 首次检出故障时刻（`channelErrorSince`），不是「上次重试时刻」**。以重试时刻为基准，首轮该字段永远为空 → 每轮重判「首次」→ **永远停在 wait、一次都不重试**（2026-07-31 实际踩到）。`-SelfTest` 有 40 分钟时序断言守这个坑。
+- **退避计时基准 = 首次检出故障时刻（`channelErrorSince`），不是「上次重试时刻」**。以重试时刻为基准，首轮该字段永远为空 → 每轮重判「首次」→ **永远停在 wait、一次都不重试**。`-SelfTest` 有 40 分钟时序断言守这个坑。
 - **自动续跑 = 杀进程 + 同 sessionId `--resume` 重开**（`Restart-ChannelErrorSession`）：报错后进程仍活着，但守护器**没有 stdin 通道**能注入「继续」，原地续跑架构上做不到。代价：重开瞬间未提交的键盘输入会丢（用户已接受）。
 - `PromptTooLong` 不参与重试：重开一样超限，只会白烧配额，直接叫人。
 - `Get-ApiErrorClass` 规则顺序即优先级：具体特征在前、`Upstream5xx` 兜底在后，否则 `502...TLS handshake` 被通用 5xx 吃掉，丢掉「检查 Clash 端口 7897」这条建议。
