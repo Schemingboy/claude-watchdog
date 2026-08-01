@@ -42,6 +42,34 @@ Stop Hook 只认两个字面正则（`ManagedStopHook.ps1`）：完成 `<watchdo
 ### 面板增删按钮必须三处联动
 `ClaudeGuard.ps1` 的按钮被布局测试硬断言（`tests/ClaudeGuard.Layout.Tests.ps1` 里的 `visibleButtons -ne N`）。加/删一个按钮要同步：① 加进 `$script:ActionButtons`（否则 busy 期不禁用，并发写 `watchdog-state.json` 丢 session）；② 加进 `Get-LayoutReport` 的两个按钮数组；③ 改布局测试的 `visibleButtons` 期望值。缺任一处，要么并发丢 session，要么布局测试失败。
 
+### 暂停（`managed=false`）是两层共同契约，Hook 与主循环都必须认
+用户在面板点「关闭窗口」时，`Invoke-CloseManaged` 把 manifest 置 `managed=false`；主循环读到它就停止守护（不再复活）。**Stop Hook 必须同样认这个开关**——它曾完全不读 `manifest.managed`，判决只看完成标记/次数/时长，于是暂停会话每回合仍被 `block` 打回去续行、`phase` 还被改写成 `continuing`（2026-08-01 实测坐实，ISSUES #13）。用户点了停止，系统却还在推，这是最基本的用户控制失效。
+
+暂停闸门必须排在**所有**判决之前，且原样透传 `iterations`/`emptyTurns`——暂停态不该消耗续行预算。`Invoke-ManagedStopHook` 与 `Invoke-ManagedPromptStart` 在暂停时都要**直接返回、不落盘**：否则 `Read-ManagedState` 的字段兜底会把 manifest 重写一遍，在「manifest 已被删除」这条路径上等于凭空造出状态文件。
+
+`Read-ManagedState` 在 manifest 缺失时默认 **`managed=$false`**（保守）。生产路径上受管会话的 manifest 一律由 `Start-ManagedClaude`/`Invoke-AdoptExternal` 在开窗**之前**写好，从不依赖这个默认值；而 manifest 可能被关闭操作或 `tests/e2e-cleanup.ps1`（无过滤清空 `managed-state/`）删掉。默认 `$true` 只会让没人守护的会话被锁进续行循环。测试里造受管场景必须**显式预写 manifest**，别依赖默认值。
+
+### 无头阶段（`-p`）在 agents 列表里没有 `status` 字段
+2026-08-01 实测两次：`claude agents --json` 对 `-p` 会话返回的键集恒为 `cwd/kind/name/pid/sessionId/startedAt`，**没有 `status`**，且 `kind` 错报成 `interactive`。凡依赖 `status` 的判断都要显式考虑这个态——`busy`/`SuspectedStuck` 两条判据在无头阶段永远不成立，会话会直落 `Waiting`「等待输入」而完全静默（ISSUES #15）。
+
+识别无头态**只能看原始属性是否存在**（`$agent.PSObject.Properties['status']`）：`Get-OptionalProperty` 会把缺失兜成 `'unknown'`，与真·未知混为一谈。
+
+子命令里无头阶段的心跳与超时**必须放后台 runspace，主线程保留 `&` 原生调用**：`--append-system-prompt` 传的是多行系统提示，由 PowerShell 按 `CommandLineToArgvW` 规则自动加引号；改成 `Start-Process -ArgumentList` 手拼命令行会把换行/空格拆成多个参数（已实测生成脚本语法即崩）。超时主动杀与「被 `Stop-SessionProcess` 外部杀」都是非零退出但处置**相反**（前者要落到交互阶段交还控制权，后者必须 `exit 0` 防复活成僵尸窗），只能靠超时 flag 分流，不能只看 `$LASTEXITCODE`。
+
+### 外部会话不进任何自愈动作分支
+自愈动作（`Restart-ChannelErrorSession`）要杀进程 + 同 sessionId `--resume` 重开，对外部会话既无 manifest 也无权限。`ChannelError` 判据必须带 `IsManaged`——漏判会让外部会话每轮重试都在 `Restart-ChannelErrorSession` 抛异常，白烧 3 次退避预算后被永久钉在 `NeedsUser`（实测 lks-88 三连失败，ISSUES #16）。外部会话也不必扫转写尾部：既然进不了该分支，每 5 秒读一次纯属白读盘。
+
+### 纳管前必须拦下 busy 会话
+纳管是重启式的（无法热挂 Hook，见下），会杀掉跑到一半的会话。而 Claude Code 的 `--resume` 对「被打断的回合」**会自动补一句继续指令让它接着跑**——用户看到的就是「源会话莫名多出一段对话」。那句注入不是守护器写的（全仓库 grep 无 `Continue from where you left off.`），**守护器无法抑制，唯一解是不打断**（ISSUES #17）。
+
+`Test-CanAdopt` 对 `busy` 一律拒绝、不留旁路；空状态**不拦**（agents 调用可能因 npm 自更新短暂失败，不能因此堵死纳管）。`Invoke-AdoptExternal` 杀进程前要实时重扫 agents 取状态，不信 state 里可能已陈旧的 `lastStatus`。
+
+### 恢复途中不许关闭会话
+`Start-ManagedConsole` 用 `WScript.Shell.Run` 拿不到新窗口 PID，恢复途中 state 里的 pid 仍是已死的旧进程。此时关闭只会把 manifest 置 `managed=false` 停掉守护，而刚拉起的新窗口既杀不掉、又从此无人守护（实测 2026-07-31 20:14:20→20:14:32，ISSUES #18）。`lastDecision` 为 `Grace`/`Resume` 时必须拒绝关闭。
+
+### SelfTest 不得写生产日志或配置
+`-SelfTest` 的假会话（`dead-complete` 等）会走 `Write-WatchLog`，此前每跑一次污染生产 `watchdog.log` 两行（已积累 54 行），是排查真故障时的噪音来源。SelfTest 入口必须把 `$script:LogPath` 重定向到临时文件。`Write-WatchLog` 因此要用 `$script:LogPath` 而非 `$LogPath`。
+
 ### 结束会话按 pid 链杀 claude 进程树，绝不按窗口标题杀进程
 Win11 默认终端是 Windows Terminal：**单 WT 进程承载用户所有终端窗口**，按标题匹配到再 `Stop-Process` 杀中的是 WT 本体＝团灭用户全部终端；且 `Process.MainWindowTitle` 只反映活动窗口，匹配本身时灵时不灵。统一走 `Get-SessionKillPlan`（纯函数：根 pid 进程名必须像 claude 才放行——防 pid 复用误杀；子孙树绝不含 WindowsTerminal/explorer）→ `Stop-SessionProcess -ClaudePid`。杀掉 claude 树后宿主 powershell 从 `&` 返回、走到 `exit 0`，窗口（含 WT 窗格）自行干净关闭——不需要也不允许碰任何终端宿主进程。
 
@@ -89,10 +117,12 @@ Claude Code 自己数「Stop Hook 连续 block 了几次」，默认第 9 次就
 两个 `*.Tests.ps1` 是**纯断言脚本，不用 `Describe`/`It`**。用 `Invoke-Pester` 跑它们会报「0 用例」且退出码 0——看着通过，其实一条没跑。必须直接执行：
 
 ```powershell
-.\ClaudeWatchdog.ps1 -SelfTest                       # 决策矩阵 + 命令拼装 + 纳管/关闭/卡住闸门/转写守卫/kill-plan/渠道故障分类与退避时序，57 用例
-powershell -NoProfile -File .\tests\ManagedStopHook.Tests.ps1      # 期望 "Hook self-test passed: 10 protocol cases"
+.\ClaudeWatchdog.ps1 -SelfTest                       # 决策矩阵 + 命令拼装 + 纳管/关闭/卡住闸门/转写守卫/kill-plan/渠道故障分类与退避时序/无头卡死/graceSeconds，66 用例
+powershell -NoProfile -File .\tests\ManagedStopHook.Tests.ps1      # 期望 "Hook self-test passed: 13 protocol cases + integration (incl. api-error + paused/orphan paths)"
 powershell -NoProfile -File .\tests\ClaudeGuard.Layout.Tests.ps1   # 期望 "PASS: ... without clipping"
 ```
+
+改守卫类逻辑时用**变异测试**确认断言不是空跑：临时删掉那行守卫、跑 SelfTest 看是否真的报错，再 `git checkout --` 还原。注意还原会连带冲掉同文件里未提交的其他改动——先提交或先 stash。
 
 改到 claude 子进程调用时，额外实跑一次确认纯净 stdout：
 ```powershell
