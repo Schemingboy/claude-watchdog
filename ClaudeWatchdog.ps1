@@ -897,10 +897,17 @@ function Start-ResumeSession {
 function Test-CanAdopt {
   # 纳管守卫：只有「外部会话」（managed=$false）且有正整数 pid 才可纳管。
   # 受管会话已在守护下、纳管无意义；无 pid 意味着进程信息缺失，无法关旧窗口。
-  param($Session)
+  #
+  # busy 会话一律拒绝（2026-08-01 用户裁决，无旁路）：纳管是重启式的，会杀掉跑到一半的会话，
+  # 而 Claude Code 的 --resume 对「被打断的回合」会自动补一句 `Continue from where you left off.`
+  # 让它继续跑（实测 lks-88 纳管于 20:45:48、转写 20:45:51 即出现该句；lks-33 同型），
+  # 随后受管 Stop Hook 接力刷「原任务尚未标记完成…」。用户看到的就是「源会话莫名输入很多文字」。
+  # 这句不是守护器写的（全仓库 grep 无此字符串），所以也不可能靠改守护器抑制——只能不打断。
+  param($Session, [string]$ClaudeStatus = '')
   if ($null -eq $Session) { return $false }
   if ([bool]$Session.managed) { return $false }
   if ([int](Get-OptionalProperty $Session 'pid' 0) -le 0) { return $false }
+  if ($ClaudeStatus -eq 'busy') { return $false }
   return $true
 }
 
@@ -969,7 +976,20 @@ function Invoke-AdoptExternal {
   $session = @($state.sessions | Where-Object { [string]$_.sessionId -eq $SessionId } | Select-Object -First 1)
   if ($session.Count -eq 0) { throw "未在登记会话中找到 sessionId=$SessionId。" }
   $session = $session[0]
-  if (-not (Test-CanAdopt $session)) { throw "会话 $($session.name) 不是可纳管的外部会话（已受管或缺进程信息）。" }
+  # 状态以本轮实时重扫为准，不用 state 文件里可能已陈旧的 lastStatus：
+  # 面板可能停留了几分钟，期间会话完全可能从 idle 转 busy。杀进程前必须看当下。
+  $liveStatus = ''
+  try {
+    $liveAgent = @(Get-ClaudeAgents | Where-Object { [string](Get-OptionalProperty $_ 'sessionId' '') -eq $SessionId } | Select-Object -First 1)
+    if ($liveAgent.Count -gt 0) { $liveStatus = [string](Get-OptionalProperty $liveAgent[0] 'status' '') }
+  } catch {
+    # 抓不到实时状态时不阻断纳管（agents 调用可能因 npm 自更新短暂失败），退回 state 里的值。
+    $liveStatus = [string](Get-OptionalProperty $session 'lastStatus' '')
+  }
+  if ($liveStatus -eq 'busy') {
+    throw "会话 $($session.name) 正在运行中，暂不能纳管。纳管是重启式的：会打断它当前的回合，而恢复后 Claude Code 会自动补一句「继续」让它接着跑，你会看到窗口里凭空多出一段对话。请等它空闲（面板显示「等待输入」）后再纳管。"
+  }
+  if (-not (Test-CanAdopt $session $liveStatus)) { throw "会话 $($session.name) 不是可纳管的外部会话（已受管或缺进程信息）。" }
   $cwd = [string]$session.cwd
   if ([string]::IsNullOrWhiteSpace($cwd) -or -not (Test-Path -LiteralPath $cwd -PathType Container)) { throw "会话工作目录不存在：$cwd" }
   $name = [string]$session.name
@@ -1727,6 +1747,11 @@ if ($SelfTest) {
   if (Test-CanAdopt ([pscustomobject]@{ managed=$true; pid=123 })) { throw 'a managed session must not be adoptable (already guarded)' }
   if (Test-CanAdopt ([pscustomobject]@{ managed=$false; pid=0 })) { throw 'a session without a live pid must not be adoptable (no window to close)' }
   if (Test-CanAdopt $null) { throw 'a null session must not be adoptable' }
+  # busy 会话不可纳管（2026-08-01）：纳管重启式打断跑到一半的回合，Claude Code 的 --resume
+  # 会自动补「继续」让它接着跑，用户看到窗口里凭空多出一段对话。守护器无法抑制那句，只能不打断。
+  if (Test-CanAdopt ([pscustomobject]@{ managed=$false; pid=123 }) 'busy') { throw 'a busy external session must not be adoptable: adopting kills a mid-flight turn and --resume auto-injects a continue prompt' }
+  if (-not (Test-CanAdopt ([pscustomobject]@{ managed=$false; pid=123 }) 'idle')) { throw 'an idle external session must stay adoptable' }
+  if (-not (Test-CanAdopt ([pscustomobject]@{ managed=$false; pid=123 }) '')) { throw 'unknown status must not block adoption (agents call can fail transiently)' }
   $passed++
 
   # 关闭守卫：只对受管会话提供「关闭窗口」；外部窗口不代用户关。
