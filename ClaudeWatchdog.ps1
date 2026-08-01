@@ -563,7 +563,8 @@ function Get-WatchDecision {
     [bool]$HasApiError = $false,
     [bool]$IsHeadless = $false,
     [double]$HeadlessTimeoutSeconds = 1800,
-    [bool]$IsManaged = $true
+    [bool]$IsManaged = $true,
+    [double]$GraceSeconds = 90
   )
 
   if ($IsLive) {
@@ -600,7 +601,9 @@ function Get-WatchDecision {
   # `--resume` 的前提是转写已落盘。从未跑过任何回合的会话（纯交互启动、用户还没发第一条消息就崩）
   # 没有转写文件，恢复窗口会立即 exit 1 报 No conversation found，三次尝试全部注定失败（ISSUES #6）。
   # 放在 Grace 之后：给刚启动的会话留够写转写的时间，别把正常启动窗口误判成不可恢复。
-  if ($AbsentSeconds -lt 90) { return 'Grace' }
+  # GraceSeconds 从 state 传入（此前硬编码 90，而 state 里的 graceSeconds 字段从无读取点——
+  # 用户改它完全无效且没有任何提示，是个「看着能配、其实是死配置」的坑，2026-08-01 修）。
+  if ($AbsentSeconds -lt $GraceSeconds) { return 'Grace' }
   if (-not $HasTranscript) { return 'NeedsUser' }
   if ($Attempts -ge $MaxAttempts) { return 'NeedsUser' }
   return 'Resume'
@@ -1039,6 +1042,15 @@ function Invoke-CloseManaged {
   if ($session.Count -eq 0) { throw "未在登记会话中找到 sessionId=$SessionId。" }
   $session = $session[0]
   if (-not (Test-CanClose $session)) { throw "会话 $($session.name) 不是受管会话，不代为关闭外部窗口。" }
+  # 恢复途中不许关：Start-ManagedConsole 用 WScript.Shell.Run 拿不到新窗口 PID（见其注释），
+  # 此时 state 里的 pid 还是那个已死的旧进程。这时候关闭只会把 manifest 置 managed=false 停掉守护，
+  # 而刚拉起的新窗口既杀不掉、又从此无人守护，成了僵尸窗（2026-07-31 日志 20:14:20 恢复第 2 次
+  # → 20:14:32 关闭报「未找到对应会话进程」即此）。等它注册进 agents（decision 不再是 Grace/Resume）
+  # 后再关，那时 pid 是新的、杀得准。
+  $pendingDecision = [string](Get-OptionalProperty $session 'lastDecision' '')
+  if (@('Grace','Resume') -contains $pendingDecision) {
+    throw "会话 $($session.name) 正在恢复中（状态：$(Get-StateLabel $pendingDecision)），此时关闭会留下一个无人守护的新窗口。请等它恢复完成（面板显示「工作中」或「等待输入」）后再关闭。"
+  }
   $manifest = Read-ManagedManifest $SessionId
   if ($null -ne $manifest) {
     $manifest.managed = $false
@@ -1299,7 +1311,7 @@ function Invoke-WatchCycle {
     }
 
     $hasApiError = $null -ne $tailError -and [bool]$tailError.isError
-    $decision = Get-WatchDecision -IsLive $isLive -ClaudeStatus $claudeStatus -HasLoop $hasLoop -HasChild $hasChild -AbsentSeconds $absentSeconds -AutoResume ([bool]$session.autoResume) -Attempts ([int]$session.resumeAttempts) -MaxAttempts ([int]$State.maxAttempts) -NoProgressSeconds $noProgressSeconds -StallSeconds ([int]$State.stallMinutes * 60) -HasTranscript $hasTranscript -HasApiError $hasApiError -IsHeadless $isHeadless -IsManaged ([bool]$session.managed)
+    $decision = Get-WatchDecision -IsLive $isLive -ClaudeStatus $claudeStatus -HasLoop $hasLoop -HasChild $hasChild -AbsentSeconds $absentSeconds -AutoResume ([bool]$session.autoResume) -Attempts ([int]$session.resumeAttempts) -MaxAttempts ([int]$State.maxAttempts) -NoProgressSeconds $noProgressSeconds -StallSeconds ([int]$State.stallMinutes * 60) -HasTranscript $hasTranscript -HasApiError $hasApiError -IsHeadless $isHeadless -IsManaged ([bool]$session.managed) -GraceSeconds ([double](Get-OptionalProperty $State 'graceSeconds' 90))
     # 「无转写不可恢复」是个静默终态，日志里必须写明原因，否则用户只看到 NeedsUser 无从判断该做什么。
     if ($decision -eq 'NeedsUser' -and -not $hasTranscript -and [bool]$session.autoResume -and [string]$session.lastDecision -ne 'NeedsUser') {
       Write-WatchLog "会话 $($session.name)（$sessionId）从未产生转写文件，无法 --resume 恢复（原因：该会话没跑过任何一个回合就退出了）。请在原目录手动开新会话，本条不再尝试恢复。" 'WARN'
@@ -1775,6 +1787,12 @@ if ($SelfTest) {
   if (-not (Test-CanClose ([pscustomobject]@{ managed=$true }))) { throw 'a managed session window must be closable' }
   if (Test-CanClose ([pscustomobject]@{ managed=$false })) { throw 'external session windows must not be closed on the user behalf' }
   if (Test-CanClose $null) { throw 'a null session must not be closable' }
+  # graceSeconds 必须真的从 state 生效：此前硬编码 90，state 里的字段无任何读取点，
+  # 用户改了完全无效也无提示（其余三个同级参数 pollSeconds/stallMinutes/maxAttempts 都是读的）。
+  if ((Get-WatchDecision -IsLive $false -AutoResume $true -AbsentSeconds 45 -GraceSeconds 30) -ne 'Resume') { throw 'graceSeconds must be honoured: absent 45s with a 30s grace window should resume, not wait' }
+  if ((Get-WatchDecision -IsLive $false -AutoResume $true -AbsentSeconds 45 -GraceSeconds 120) -ne 'Grace') { throw 'graceSeconds must be honoured: absent 45s with a 120s grace window must stay in grace' }
+  if ((Get-WatchDecision -IsLive $false -AutoResume $true -AbsentSeconds 100) -ne 'Resume') { throw 'default grace window (90s) must be unchanged when the parameter is omitted' }
+  $passed++
   $passed++
 
   # 卡住告警去重闸门：SuspectedStuck 每 5 秒复判一次，无闸门会刷屏；但也不能「提一次就永不再提」。
