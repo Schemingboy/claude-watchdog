@@ -562,7 +562,8 @@ function Get-WatchDecision {
     [bool]$HasTranscript = $true,
     [bool]$HasApiError = $false,
     [bool]$IsHeadless = $false,
-    [double]$HeadlessTimeoutSeconds = 1800
+    [double]$HeadlessTimeoutSeconds = 1800,
+    [bool]$IsManaged = $true
   )
 
   if ($IsLive) {
@@ -578,7 +579,13 @@ function Get-WatchDecision {
     if ($ClaudeStatus -eq 'busy') { return 'Working' }
     # 进程活着、状态 idle、但最后一轮是 API 报错——这正是两层守护此前的共同盲区：
     # Hook 没被调用，主循环把它判成「等待输入」，日志里一片祥和（2026-07-30 实测 10 次全落这里）。
-    if ($HasApiError) { return 'ChannelError' }
+    #
+    # 仅限受管会话：自愈动作（Restart-ChannelErrorSession）要杀进程并用 --resume 重开，
+    # 对外部会话既无 manifest 也无权限。此前漏判 IsManaged，外部会话照样进重试计划，
+    # 每次都在 Restart-ChannelErrorSession 抛「不是受管会话」，白烧 3 次预算后永久钉在
+    # NeedsUser——2026-07-31 日志里 lks-88 连报 3 次即此（20:33/20:36/20:43）。
+    # 外部会话的报错交给用户自己处理，守护器只观察。
+    if ($HasApiError -and $IsManaged) { return 'ChannelError' }
     if ($HasLoop) { return 'ScheduledSleep' }
     return 'Waiting'
   }
@@ -1270,7 +1277,9 @@ function Invoke-WatchCycle {
       if (-not [string]::IsNullOrWhiteSpace([string]$session.transcriptPath) -and (Test-Path -LiteralPath $session.transcriptPath)) {
         $noProgressSeconds = ($now - (Get-Item -LiteralPath $session.transcriptPath).LastWriteTime).TotalSeconds
         # 只在非 busy 时扫尾部：busy 说明新回合已在跑，旧报错无意义，且省掉每 5 秒一次的读盘。
-        if ($claudeStatus -ne 'busy') { $tailError = Get-TranscriptTailError -TranscriptPath ([string]$session.transcriptPath) }
+        # 外部会话也跳过：它们进不了 ChannelError（自愈要杀进程+--resume，对外部会话做不到），
+        # 扫了也只是白读盘——受管转写实测可达 1.4MB+，老机器上每 5 秒全扫会明显拖慢。
+        if ($claudeStatus -ne 'busy' -and [bool]$session.managed) { $tailError = Get-TranscriptTailError -TranscriptPath ([string]$session.transcriptPath) }
       }
     } else {
       $hasChild = Test-DescendantAlive -ParentPid ([int]$session.pid) -Processes $processes
@@ -1290,7 +1299,7 @@ function Invoke-WatchCycle {
     }
 
     $hasApiError = $null -ne $tailError -and [bool]$tailError.isError
-    $decision = Get-WatchDecision -IsLive $isLive -ClaudeStatus $claudeStatus -HasLoop $hasLoop -HasChild $hasChild -AbsentSeconds $absentSeconds -AutoResume ([bool]$session.autoResume) -Attempts ([int]$session.resumeAttempts) -MaxAttempts ([int]$State.maxAttempts) -NoProgressSeconds $noProgressSeconds -StallSeconds ([int]$State.stallMinutes * 60) -HasTranscript $hasTranscript -HasApiError $hasApiError -IsHeadless $isHeadless
+    $decision = Get-WatchDecision -IsLive $isLive -ClaudeStatus $claudeStatus -HasLoop $hasLoop -HasChild $hasChild -AbsentSeconds $absentSeconds -AutoResume ([bool]$session.autoResume) -Attempts ([int]$session.resumeAttempts) -MaxAttempts ([int]$State.maxAttempts) -NoProgressSeconds $noProgressSeconds -StallSeconds ([int]$State.stallMinutes * 60) -HasTranscript $hasTranscript -HasApiError $hasApiError -IsHeadless $isHeadless -IsManaged ([bool]$session.managed)
     # 「无转写不可恢复」是个静默终态，日志里必须写明原因，否则用户只看到 NeedsUser 无从判断该做什么。
     if ($decision -eq 'NeedsUser' -and -not $hasTranscript -and [bool]$session.autoResume -and [string]$session.lastDecision -ne 'NeedsUser') {
       Write-WatchLog "会话 $($session.name)（$sessionId）从未产生转写文件，无法 --resume 恢复（原因：该会话没跑过任何一个回合就退出了）。请在原目录手动开新会话，本条不再尝试恢复。" 'WARN'
@@ -1498,7 +1507,15 @@ if ($SelfTest) {
     # 交互会话即使长期无进展也不该被当成无头卡死（IsHeadless 默认 $false 的回归保护）。
     @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; NoProgressSeconds=1900 }; Expected='Waiting' },
     # 无头且尾部有报错：渠道故障的自愈路径优先，别被卡死告警吃掉（重开后本就会转交互）。
-    @{ Args = @{ IsLive=$true; ClaudeStatus=''; IsHeadless=$true; NoProgressSeconds=600; HasApiError=$true }; Expected='ChannelError' }
+    @{ Args = @{ IsLive=$true; ClaudeStatus=''; IsHeadless=$true; NoProgressSeconds=600; HasApiError=$true }; Expected='ChannelError' },
+    # 2026-08-01：外部会话绝不进 ChannelError——自愈要杀进程 + --resume 重开，对外部会话
+    # 既无 manifest 也无权限，此前漏判导致 Restart-ChannelErrorSession 连抛 3 次、
+    # 白烧退避预算后把会话永久钉在 NeedsUser（实测 lks-88 20:33/20:36/20:43 三连）。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasApiError=$true; IsManaged=$false }; Expected='Waiting' },
+    # 受管会话行为不变（回归保护：IsManaged 默认 $true）。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasApiError=$true; IsManaged=$true }; Expected='ChannelError' },
+    # 外部 loop 会话同理：报错不接管，回到它自己的休眠语义。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasLoop=$true; HasApiError=$true; IsManaged=$false }; Expected='ScheduledSleep' }
   )
   $passed = 0
   foreach ($case in $cases) {
