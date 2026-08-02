@@ -6,7 +6,45 @@
 
 ## 未关闭
 
-（暂无）
+> 以下三条均为 2026-08-01 那批修复的遗留，**用户决定按实际遇到再修**，不主动动手。每条都写清了「怎么确认真的碰上了」，遇到时照做即可。
+
+### #20 `Dry Run` 守护进程残留未排查（低，但后果重）· 待用户遇到
+
+**现象**：生产 `watchdog.log` 里有 3 行 `Dry Run：会话 … 已满足恢复条件，但未启动 Claude`（2026-07-31 13:59:26 一条、18:35:28 两条）。
+
+**已知**：`-DryRun` 只由脚本参数经两处 `Invoke-WatchCycle -WhatIfOnly` 生效，`.cmd`/`.vbs`/`tests`/`docs` 全无传参处，故判断为手工运行残留而非固定入口误配。
+
+**风险**：若真有一个 `-Watch -DryRun` 的守护进程常驻，它只记日志、**永不真正恢复**——守护完全失效却看不出来（日志照常滚动）。
+
+**怎么确认碰上了**：发现会话崩溃后没被恢复、但日志里有 `Dry Run` 字样。查现存 watcher 的命令行：
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+  Where-Object { $_.CommandLine -match 'ClaudeWatchdog' } |
+  Select-Object ProcessId, CommandLine
+```
+
+**修复方向（若确认）**：`WhatIfOnly` 时给日志打醒目前缀、面板显示演练态；另外 `Write-WatchState`（`Invoke-WatchCycle` 末尾）在 DryRun 下也无条件落盘，演练会改写真实 state、DryRun 分支还会递增 `channelRetryAttempts` 烧掉真实退避预算——一并处理。
+
+### #21 端到端暂停验收未跑（低）· 待用户遇到
+
+#13 的协议层与端到端 Hook 测试已覆盖（`tests/ManagedStopHook.Tests.ps1` 的 paused/orphan 两条），但真实窗口的完整闭环没跑过。
+
+**怎么验**：起一个受管会话跑任务 → 面板右键「关闭窗口」→ 若该 claude 进程仍活着，看它后续回合**是否还出现**「第 N 次续行」日志。正常应为：不再出现，且 Hook 日志有「已暂停守护，放行本回合」。
+
+**若发现仍在续行**：说明 #13 的修复在真实链路上没生效（协议层已验通过，优先查 manifest 的 `managed` 字段是否真的被 `Invoke-CloseManaged` 写成了 `false`）。
+
+### #22 `iterations`/`startedAt` 连带归零，20 次/2h 双闸门实际约束力弱于文档（中）· 待裁决
+
+**现象**：`Invoke-ManagedPromptStart`（`UserPromptSubmit` 触发）同时重置 `iterations`、`emptyTurns` **和 `startedAt`**。交互会话里用户只要偶尔说一句话，两道上限就被一起清零、永远咬合不上。日志表现为同一 sessionId 的续行计数反复「1,2,3,4 → 又回到 1」（2026-07-31 21:13–21:22 实录）。
+
+**这不是 bug，是有意设计**：翻 phase 是为了让「新任务首回合就崩溃」能被恢复（见 CLAUDE.md「状态字段必须全量补全」一节与本文件 #9）。问题在于 `startedAt` 跟着归零属于**顺带的副作用**，使得设计承诺的「单任务 20 次 / 2 小时封顶」在交互场景下形同虚设——文档没有反映这一点。
+
+**两个选项，待用户裁决**：
+1. 接受现状，改文档措辞（把上限描述为「单次连续无人干预时段内」而非「单任务」）；
+2. 让 `startedAt` 不跟着 `iterations` 归零，只在 phase 真正转终态时重置——2 小时闸门恢复原意，但长交互会话可能在中途被判超时。
+
+**怎么确认碰上了**：一个长交互会话跑了远超 2 小时、续行次数也远超 20 次却从未触发上限提示。
 
 ---
 
