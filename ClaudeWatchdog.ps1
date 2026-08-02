@@ -220,7 +220,7 @@ $ManagedChannelRetryPrompt = '守护器检测到上一回合被接口错误（�
 function Write-WatchLog {
   param([string]$Message, [string]$Level = 'INFO')
   $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
-  Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+  Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8
   Write-Host $line
 }
 
@@ -560,17 +560,33 @@ function Get-WatchDecision {
     [double]$NoProgressSeconds = 0,
     [double]$StallSeconds = 1200,
     [bool]$HasTranscript = $true,
-    [bool]$HasApiError = $false
+    [bool]$HasApiError = $false,
+    [bool]$IsHeadless = $false,
+    [double]$HeadlessTimeoutSeconds = 1800,
+    [bool]$IsManaged = $true,
+    [double]$GraceSeconds = 90
   )
 
   if ($IsLive) {
+    # 无头阶段（-p，恢复/渠道重开的 A 段）卡死是此前彻底的盲区：2026-08-01 实测 `claude agents --json`
+    # 对 -p 会话不返回 status 字段（kind 还错报成 interactive），于是 $ClaudeStatus 为空串——
+    # busy/SuspectedStuck 两条判据全不命中，会话直落最下面的 Waiting「等待输入」，日志一片祥和。
+    # 卡在这里的 -p 阶段没有任何超时能救它（WScript.Shell.Run 异步启动，守护器连 PID 都拿不到）。
+    # 放在最前面：无头阶段本就不该「等待输入」，任何空 status + 长时间无进展都按卡死处理。
+    if ($IsHeadless -and $NoProgressSeconds -ge $HeadlessTimeoutSeconds) { return 'HeadlessStuck' }
     if ($ClaudeStatus -eq 'busy' -and $NoProgressSeconds -ge $StallSeconds) { return 'SuspectedStuck' }
     # busy 优先于 ChannelError：会话已经在跑新回合了，说明渠道至少这一刻是通的，
     # 转写尾部那条旧报错不该再触发告警。
     if ($ClaudeStatus -eq 'busy') { return 'Working' }
     # 进程活着、状态 idle、但最后一轮是 API 报错——这正是两层守护此前的共同盲区：
     # Hook 没被调用，主循环把它判成「等待输入」，日志里一片祥和（2026-07-30 实测 10 次全落这里）。
-    if ($HasApiError) { return 'ChannelError' }
+    #
+    # 仅限受管会话：自愈动作（Restart-ChannelErrorSession）要杀进程并用 --resume 重开，
+    # 对外部会话既无 manifest 也无权限。此前漏判 IsManaged，外部会话照样进重试计划，
+    # 每次都在 Restart-ChannelErrorSession 抛「不是受管会话」，白烧 3 次预算后永久钉在
+    # NeedsUser——2026-07-31 日志里 lks-88 连报 3 次即此（20:33/20:36/20:43）。
+    # 外部会话的报错交给用户自己处理，守护器只观察。
+    if ($HasApiError -and $IsManaged) { return 'ChannelError' }
     if ($HasLoop) { return 'ScheduledSleep' }
     return 'Waiting'
   }
@@ -585,7 +601,9 @@ function Get-WatchDecision {
   # `--resume` 的前提是转写已落盘。从未跑过任何回合的会话（纯交互启动、用户还没发第一条消息就崩）
   # 没有转写文件，恢复窗口会立即 exit 1 报 No conversation found，三次尝试全部注定失败（ISSUES #6）。
   # 放在 Grace 之后：给刚启动的会话留够写转写的时间，别把正常启动窗口误判成不可恢复。
-  if ($AbsentSeconds -lt 90) { return 'Grace' }
+  # GraceSeconds 从 state 传入（此前硬编码 90，而 state 里的 graceSeconds 字段从无读取点——
+  # 用户改它完全无效且没有任何提示，是个「看着能配、其实是死配置」的坑，2026-08-01 修）。
+  if ($AbsentSeconds -lt $GraceSeconds) { return 'Grace' }
   if (-not $HasTranscript) { return 'NeedsUser' }
   if ($Attempts -ge $MaxAttempts) { return 'NeedsUser' }
   return 'Resume'
@@ -708,7 +726,8 @@ function Get-ManagedChildCommand {
     [string]$DisplayName,
     [bool]$SkipPermissions = $false,
     [string]$Prompt = '',
-    [bool]$IsResume = $false
+    [bool]$IsResume = $false,
+    [int]$HeadlessTimeoutSeconds = 1800
   )
   $cwdLiteral = ConvertTo-SingleQuotedLiteral $Cwd
   $claudeLiteral = ConvertTo-SingleQuotedLiteral (Get-ClaudeExecutablePath)
@@ -745,10 +764,43 @@ function Get-ManagedChildCommand {
     $promptLiteral = ConvertTo-SingleQuotedLiteral $Prompt
     $phaseAFlag = if ($IsResume) { "--resume $sessionLiteral" } else { "--session-id $sessionLiteral" }
     $lines += "Write-Host '守护任务执行中（无头阶段），完成后进入交互模式...' -ForegroundColor Cyan"
+    # 无头阶段必须可观测且有上限：裸同步调用时窗口只有开头那一行，卡住与正常长任务外观完全一致
+    # （2026-08-01 实测守护器侧也看不见——`claude agents --json` 对 -p 会话不返回 status 字段）。
+    #
+    # 心跳与超时放后台 runspace，主线程**必须**留给 `&` 原生调用：`--append-system-prompt` 传的是
+    # 多行系统提示，`&` 由 PowerShell 自动按 CommandLineToArgvW 规则加引号，改成
+    # `Start-Process -ArgumentList` 手拼命令行会把换行和空格拆成多个参数（已实测语法即崩）。
+    # runspace 与主线程同进程，[Console]::WriteLine 直接落到这个可见窗口。
+    $lines += "`$hbFlag = Join-Path `$env:TEMP ('claude-watchdog-headless-{0}.flag' -f `$PID)"
+    $lines += "Remove-Item -LiteralPath `$hbFlag -Force -ErrorAction SilentlyContinue"
+    $lines += "`$hbRunspace = [runspacefactory]::CreateRunspace(); `$hbRunspace.Open()"
+    $lines += "`$hbRunspace.SessionStateProxy.SetVariable('parentPid', `$PID)"
+    $lines += "`$hbRunspace.SessionStateProxy.SetVariable('timeoutSec', $HeadlessTimeoutSeconds)"
+    $lines += "`$hbRunspace.SessionStateProxy.SetVariable('flagPath', `$hbFlag)"
+    $lines += "`$hbPs = [powershell]::Create(); `$hbPs.Runspace = `$hbRunspace"
+    $lines += "[void]`$hbPs.AddScript({"
+    $lines += "  `$start = Get-Date; `$beat = 60"
+    $lines += "  while (`$true) {"
+    $lines += "    Start-Sleep -Seconds 5"
+    $lines += "    `$el = ((Get-Date) - `$start).TotalSeconds"
+    $lines += "    if (`$el -ge `$beat) { [Console]::WriteLine(('  [无头阶段] 已运行 {0} 分钟…' -f [int](`$el / 60))); `$beat += 60 }"
+    $lines += "    if (`$el -ge `$timeoutSec) {"
+    $lines += "      Set-Content -LiteralPath `$flagPath -Value 'timeout' -ErrorAction SilentlyContinue"
+    $lines += "      [Console]::WriteLine('  [无头阶段] 超过 $([int]($HeadlessTimeoutSeconds / 60)) 分钟无结束迹象，判定卡死，转交互模式接手。')"
+    $lines += "      Get-CimInstance Win32_Process -Filter ('ParentProcessId=' + `$parentPid) -ErrorAction SilentlyContinue | Where-Object { `$_.Name -match '^(claude|node)' } | ForEach-Object { Stop-Process -Id `$_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    $lines += "      break"
+    $lines += "    }"
+    $lines += "  }"
+    $lines += "})"
+    $lines += "`$hbHandle = `$hbPs.BeginInvoke()"
     $lines += "& $claudeLiteral -p $phaseAFlag $sharedArgs $promptLiteral"
-    # 无头阶段非零退出（被 Stop-SessionProcess 杀掉、claude 崩溃）绝不能掉进交互 --resume——
-    # 那会把刚被关闭的会话原地复活成一个无人守护的僵尸窗口。非零=会话已终止，窗口自清。
-    $lines += "if (`$LASTEXITCODE -ne 0) { exit 0 }"
+    $lines += "`$headlessExit = `$LASTEXITCODE"
+    $lines += "try { `$hbPs.Stop() } catch { }; try { `$hbRunspace.Close() } catch { }"
+    $lines += "`$headlessTimedOut = Test-Path -LiteralPath `$hbFlag"
+    $lines += "Remove-Item -LiteralPath `$hbFlag -Force -ErrorAction SilentlyContinue"
+    # 超时杀掉与「被 Stop-SessionProcess 外部杀掉」都是非零退出，处置却相反：前者要落到交互阶段
+    # 把控制权交还用户，后者是会话已被关闭、绝不能复活成无人守护的僵尸窗。靠 flag 分流，不能只看退出码。
+    $lines += "if (-not `$headlessTimedOut -and `$headlessExit -ne 0) { exit 0 }"
     $lines += "& $claudeLiteral --resume $sessionLiteral $sharedArgs"
   } elseif ($IsResume) {
     $lines += "& $claudeLiteral --resume $sessionLiteral $sharedArgs"
@@ -855,10 +907,17 @@ function Start-ResumeSession {
 function Test-CanAdopt {
   # 纳管守卫：只有「外部会话」（managed=$false）且有正整数 pid 才可纳管。
   # 受管会话已在守护下、纳管无意义；无 pid 意味着进程信息缺失，无法关旧窗口。
-  param($Session)
+  #
+  # busy 会话一律拒绝（2026-08-01 用户裁决，无旁路）：纳管是重启式的，会杀掉跑到一半的会话，
+  # 而 Claude Code 的 --resume 对「被打断的回合」会自动补一句 `Continue from where you left off.`
+  # 让它继续跑（实测 lks-88 纳管于 20:45:48、转写 20:45:51 即出现该句；lks-33 同型），
+  # 随后受管 Stop Hook 接力刷「原任务尚未标记完成…」。用户看到的就是「源会话莫名输入很多文字」。
+  # 这句不是守护器写的（全仓库 grep 无此字符串），所以也不可能靠改守护器抑制——只能不打断。
+  param($Session, [string]$ClaudeStatus = '')
   if ($null -eq $Session) { return $false }
   if ([bool]$Session.managed) { return $false }
   if ([int](Get-OptionalProperty $Session 'pid' 0) -le 0) { return $false }
+  if ($ClaudeStatus -eq 'busy') { return $false }
   return $true
 }
 
@@ -927,7 +986,20 @@ function Invoke-AdoptExternal {
   $session = @($state.sessions | Where-Object { [string]$_.sessionId -eq $SessionId } | Select-Object -First 1)
   if ($session.Count -eq 0) { throw "未在登记会话中找到 sessionId=$SessionId。" }
   $session = $session[0]
-  if (-not (Test-CanAdopt $session)) { throw "会话 $($session.name) 不是可纳管的外部会话（已受管或缺进程信息）。" }
+  # 状态以本轮实时重扫为准，不用 state 文件里可能已陈旧的 lastStatus：
+  # 面板可能停留了几分钟，期间会话完全可能从 idle 转 busy。杀进程前必须看当下。
+  $liveStatus = ''
+  try {
+    $liveAgent = @(Get-ClaudeAgents | Where-Object { [string](Get-OptionalProperty $_ 'sessionId' '') -eq $SessionId } | Select-Object -First 1)
+    if ($liveAgent.Count -gt 0) { $liveStatus = [string](Get-OptionalProperty $liveAgent[0] 'status' '') }
+  } catch {
+    # 抓不到实时状态时不阻断纳管（agents 调用可能因 npm 自更新短暂失败），退回 state 里的值。
+    $liveStatus = [string](Get-OptionalProperty $session 'lastStatus' '')
+  }
+  if ($liveStatus -eq 'busy') {
+    throw "会话 $($session.name) 正在运行中，暂不能纳管。纳管是重启式的：会打断它当前的回合，而恢复后 Claude Code 会自动补一句「继续」让它接着跑，你会看到窗口里凭空多出一段对话。请等它空闲（面板显示「等待输入」）后再纳管。"
+  }
+  if (-not (Test-CanAdopt $session $liveStatus)) { throw "会话 $($session.name) 不是可纳管的外部会话（已受管或缺进程信息）。" }
   $cwd = [string]$session.cwd
   if ([string]::IsNullOrWhiteSpace($cwd) -or -not (Test-Path -LiteralPath $cwd -PathType Container)) { throw "会话工作目录不存在：$cwd" }
   $name = [string]$session.name
@@ -970,6 +1042,15 @@ function Invoke-CloseManaged {
   if ($session.Count -eq 0) { throw "未在登记会话中找到 sessionId=$SessionId。" }
   $session = $session[0]
   if (-not (Test-CanClose $session)) { throw "会话 $($session.name) 不是受管会话，不代为关闭外部窗口。" }
+  # 恢复途中不许关：Start-ManagedConsole 用 WScript.Shell.Run 拿不到新窗口 PID（见其注释），
+  # 此时 state 里的 pid 还是那个已死的旧进程。这时候关闭只会把 manifest 置 managed=false 停掉守护，
+  # 而刚拉起的新窗口既杀不掉、又从此无人守护，成了僵尸窗（2026-07-31 日志 20:14:20 恢复第 2 次
+  # → 20:14:32 关闭报「未找到对应会话进程」即此）。等它注册进 agents（decision 不再是 Grace/Resume）
+  # 后再关，那时 pid 是新的、杀得准。
+  $pendingDecision = [string](Get-OptionalProperty $session 'lastDecision' '')
+  if (@('Grace','Resume') -contains $pendingDecision) {
+    throw "会话 $($session.name) 正在恢复中（状态：$(Get-StateLabel $pendingDecision)），此时关闭会留下一个无人守护的新窗口。请等它恢复完成（面板显示「工作中」或「等待输入」）后再关闭。"
+  }
   $manifest = Read-ManagedManifest $SessionId
   if ($null -ne $manifest) {
     $manifest.managed = $false
@@ -1011,6 +1092,7 @@ function Get-StateLabel {
     Resume = '准备恢复'
     NeedsUser = '需要用户处理'
     SuspectedStuck = '疑似卡住'
+    HeadlessStuck = '无头阶段疑似卡死'
     Complete = '已完成'
     LoopEnded = '循环已结束（不恢复）'
     ChannelError = '渠道故障'
@@ -1182,6 +1264,7 @@ function Invoke-WatchCycle {
     $claudeStatus = ''
     $hasTranscript = $true
     $tailError = $null
+    $isHeadless = $false
     if ($isLive) {
       $agent = $agentMap[$sessionId]
       $session.pid = [int](Get-OptionalProperty $agent 'pid' $session.pid)
@@ -1194,6 +1277,11 @@ function Invoke-WatchCycle {
       $session.resumeProcessId = $null
       $session.resumeAttempts = 0
       $claudeStatus = [string](Get-OptionalProperty $agent 'status' 'unknown')
+      # 无头（-p）会话在 agents 列表里**没有 status 字段**（2026-08-01 实测两次，kind 还错报成
+      # interactive，无法据此区分）。Get-OptionalProperty 会把缺失兜成 'unknown'，与「真的未知」
+      # 混为一谈，所以这里必须看原始属性是否存在。这是识别无头阶段的唯一可靠信号。
+      $statusProperty = $agent.PSObject.Properties['status']
+      $isHeadless = ($null -eq $statusProperty) -or ($null -eq $statusProperty.Value)
       if ([string]::IsNullOrWhiteSpace([string]$session.transcriptPath)) {
         $transcript = Get-ChildItem -LiteralPath (Join-Path $env:USERPROFILE '.claude\projects') -Recurse -File -Filter "$sessionId.jsonl" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($null -ne $transcript) { $session.transcriptPath = $transcript.FullName }
@@ -1201,7 +1289,9 @@ function Invoke-WatchCycle {
       if (-not [string]::IsNullOrWhiteSpace([string]$session.transcriptPath) -and (Test-Path -LiteralPath $session.transcriptPath)) {
         $noProgressSeconds = ($now - (Get-Item -LiteralPath $session.transcriptPath).LastWriteTime).TotalSeconds
         # 只在非 busy 时扫尾部：busy 说明新回合已在跑，旧报错无意义，且省掉每 5 秒一次的读盘。
-        if ($claudeStatus -ne 'busy') { $tailError = Get-TranscriptTailError -TranscriptPath ([string]$session.transcriptPath) }
+        # 外部会话也跳过：它们进不了 ChannelError（自愈要杀进程+--resume，对外部会话做不到），
+        # 扫了也只是白读盘——受管转写实测可达 1.4MB+，老机器上每 5 秒全扫会明显拖慢。
+        if ($claudeStatus -ne 'busy' -and [bool]$session.managed) { $tailError = Get-TranscriptTailError -TranscriptPath ([string]$session.transcriptPath) }
       }
     } else {
       $hasChild = Test-DescendantAlive -ParentPid ([int]$session.pid) -Processes $processes
@@ -1221,7 +1311,7 @@ function Invoke-WatchCycle {
     }
 
     $hasApiError = $null -ne $tailError -and [bool]$tailError.isError
-    $decision = Get-WatchDecision -IsLive $isLive -ClaudeStatus $claudeStatus -HasLoop $hasLoop -HasChild $hasChild -AbsentSeconds $absentSeconds -AutoResume ([bool]$session.autoResume) -Attempts ([int]$session.resumeAttempts) -MaxAttempts ([int]$State.maxAttempts) -NoProgressSeconds $noProgressSeconds -StallSeconds ([int]$State.stallMinutes * 60) -HasTranscript $hasTranscript -HasApiError $hasApiError
+    $decision = Get-WatchDecision -IsLive $isLive -ClaudeStatus $claudeStatus -HasLoop $hasLoop -HasChild $hasChild -AbsentSeconds $absentSeconds -AutoResume ([bool]$session.autoResume) -Attempts ([int]$session.resumeAttempts) -MaxAttempts ([int]$State.maxAttempts) -NoProgressSeconds $noProgressSeconds -StallSeconds ([int]$State.stallMinutes * 60) -HasTranscript $hasTranscript -HasApiError $hasApiError -IsHeadless $isHeadless -IsManaged ([bool]$session.managed) -GraceSeconds ([double](Get-OptionalProperty $State 'graceSeconds' 90))
     # 「无转写不可恢复」是个静默终态，日志里必须写明原因，否则用户只看到 NeedsUser 无从判断该做什么。
     if ($decision -eq 'NeedsUser' -and -not $hasTranscript -and [bool]$session.autoResume -and [string]$session.lastDecision -ne 'NeedsUser') {
       Write-WatchLog "会话 $($session.name)（$sessionId）从未产生转写文件，无法 --resume 恢复（原因：该会话没跑过任何一个回合就退出了）。请在原目录手动开新会话，本条不再尝试恢复。" 'WARN'
@@ -1233,6 +1323,23 @@ function Invoke-WatchCycle {
     # 于是「活着但卡住」——典型是命令卡在权限弹窗上等人点确认——守护器全程静默。
     # 2026-07-25 实测：一条命中 ask 规则的命令卡了 2 小时 54 分钟，log 里一条 WARN 都没有。
     # 这里给它接上真实动作：记 WARN + 桌面通知，去重闸门防每 5 秒刷屏。只告警不干预（见 Send-StallNotification）。
+    # 无头阶段卡死：子窗口自己会在同一超时后杀 A 段并落到交互（见 Get-ManagedChildCommand），
+    # 守护器侧只负责让它在日志/面板可见——两边同一个 1800 秒阈值，谁先到都能收场。
+    # 与 SuspectedStuck 一样只告警不干预：杀掉整个会话会连交互阶段的上下文一起丢。
+    if ($decision -eq 'HeadlessStuck') {
+      $session.stallSeconds = [int]$noProgressSeconds
+      if (Test-ShouldNotifyStall -LastNotifiedAt ([string](Get-OptionalProperty $session 'stallNotifiedAt' '')) -Now $now) {
+        $minutes = [math]::Round($noProgressSeconds / 60.0, 1)
+        if ($WhatIfOnly) {
+          Write-WatchLog "Dry Run：会话 $($session.name) 无头阶段疑似卡死 $minutes 分钟，未发送通知。" 'WARN'
+        } else {
+          Write-WatchLog "会话 $($session.name) 无头阶段（-p）疑似卡死：转写已 $minutes 分钟无更新，且 agents 未报 status。子窗口会在超时后自行转入交互模式，请切过去查看是否卡在权限确认上。" 'WARN'
+          Send-StallNotification -Name ([string]$session.name) -SessionId $sessionId -StalledSeconds ([int]$noProgressSeconds) -Cwd ([string]$session.cwd)
+        }
+        $session.stallNotifiedAt = $now.ToString('o')
+      }
+    }
+
     if ($decision -eq 'SuspectedStuck') {
       $session.stallSeconds = [int]$noProgressSeconds
       if (Test-ShouldNotifyStall -LastNotifiedAt ([string](Get-OptionalProperty $session 'stallNotifiedAt' '')) -Now $now) {
@@ -1243,8 +1350,10 @@ function Invoke-WatchCycle {
         }
         $session.stallNotifiedAt = $now.ToString('o')
       }
-    } elseif ([string]$session.lastDecision -eq 'SuspectedStuck') {
+    } elseif (@('SuspectedStuck','HeadlessStuck') -contains [string]$session.lastDecision) {
       # 恢复进展后清闸门，下次再卡住能立即重新告警（否则 10 分钟窗口内的二次卡住会被吞掉）。
+      # 两种卡死态共用 stallNotifiedAt 闸门，故这里必须同时认——只认 SuspectedStuck 会让
+      # 无头卡死恢复后闸门永远留在已通知状态，下次真卡死时被静默吞掉。
       $session.stallNotifiedAt = $null
       $session.stallSeconds = 0
       Write-WatchLog "会话 $($session.name) 已恢复进展（此前疑似卡住）。"
@@ -1357,6 +1466,11 @@ function Invoke-WatchCycle {
 if ($LibraryOnly) { return }
 
 if ($SelfTest) {
+  # SelfTest 的假会话（dead-complete / dead-needsuser）经 Remove-DeadManagedSessions 会走
+  # Write-WatchLog，此前每跑一次就往生产 watchdog.log 追加两行假记录（实测积累 25 行）。
+  # 排查真故障时这些假行与真实记录混在一起，正是让前面几个 bug 难以定位的噪音来源之一。
+  # 重定向到临时文件：断言逻辑不变，生产日志保持干净。
+  $script:LogPath = Join-Path $env:TEMP "claude-watchdog-selftest-$PID.log"
   $cases = @(
     @{ Args = @{ IsLive=$true; ClaudeStatus='busy'; HasLoop=$false }; Expected='Working' },
     @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasLoop=$true }; Expected='ScheduledSleep' },
@@ -1394,7 +1508,26 @@ if ($SelfTest) {
     # loop 会话报错同样要告警——ScheduledSleep 会把故障伪装成正常休眠。
     @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasLoop=$true; HasApiError=$true }; Expected='ChannelError' },
     # 进程已退出的分支不受影响：那条路走恢复逻辑，不看转写尾部。
-    @{ Args = @{ IsLive=$false; AutoResume=$true; AbsentSeconds=120; HasApiError=$true }; Expected='Resume' }
+    @{ Args = @{ IsLive=$false; AutoResume=$true; AbsentSeconds=120; HasApiError=$true }; Expected='Resume' },
+    # 2026-08-01：无头（-p）会话在 agents 里不报 status，此前直落 Waiting 完全静默。
+    # 超过 HeadlessTimeoutSeconds 无进展必须判 HeadlessStuck。
+    @{ Args = @{ IsLive=$true; ClaudeStatus=''; IsHeadless=$true; NoProgressSeconds=1900; HeadlessTimeoutSeconds=1800 }; Expected='HeadlessStuck' },
+    # 未到阈值的无头阶段是正常长任务，不能误报（大转写续跑确实可能跑十几分钟）。
+    @{ Args = @{ IsLive=$true; ClaudeStatus=''; IsHeadless=$true; NoProgressSeconds=600; HeadlessTimeoutSeconds=1800 }; Expected='Waiting' },
+    # 无头判据优先于 SuspectedStuck：无头阶段本就不报 status，走 busy 那条判据永远不成立。
+    @{ Args = @{ IsLive=$true; ClaudeStatus=''; IsHeadless=$true; NoProgressSeconds=1900; HeadlessTimeoutSeconds=1800; StallSeconds=1200 }; Expected='HeadlessStuck' },
+    # 交互会话即使长期无进展也不该被当成无头卡死（IsHeadless 默认 $false 的回归保护）。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; NoProgressSeconds=1900 }; Expected='Waiting' },
+    # 无头且尾部有报错：渠道故障的自愈路径优先，别被卡死告警吃掉（重开后本就会转交互）。
+    @{ Args = @{ IsLive=$true; ClaudeStatus=''; IsHeadless=$true; NoProgressSeconds=600; HasApiError=$true }; Expected='ChannelError' },
+    # 2026-08-01：外部会话绝不进 ChannelError——自愈要杀进程 + --resume 重开，对外部会话
+    # 既无 manifest 也无权限，此前漏判导致 Restart-ChannelErrorSession 连抛 3 次、
+    # 白烧退避预算后把会话永久钉在 NeedsUser（实测 lks-88 20:33/20:36/20:43 三连）。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasApiError=$true; IsManaged=$false }; Expected='Waiting' },
+    # 受管会话行为不变（回归保护：IsManaged 默认 $true）。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasApiError=$true; IsManaged=$true }; Expected='ChannelError' },
+    # 外部 loop 会话同理：报错不接管，回到它自己的休眠语义。
+    @{ Args = @{ IsLive=$true; ClaudeStatus='idle'; HasLoop=$true; HasApiError=$true; IsManaged=$false }; Expected='ScheduledSleep' }
   )
   $passed = 0
   foreach ($case in $cases) {
@@ -1601,7 +1734,17 @@ if ($SelfTest) {
   # 且无头阶段被杀/崩溃（非零退出）绝不能掉进交互 --resume 把刚关闭的会话复活成僵尸窗口。
   if ($titleProbe -notmatch '(?m)^exit 0$') { throw 'managed child command must end with exit 0, or killed sessions leave dead WT panes behind' }
   $resumeGuardProbe = Get-ManagedChildCommand -Cwd 'C:\demo' -SessionId 'sid-guard' -SettingsPath 'C:\settings.json' -DisplayName 'demo' -Prompt '任务' -IsResume $true
-  if ($resumeGuardProbe -notmatch '(?m)LASTEXITCODE -ne 0.*exit 0') { throw 'two-phase launch must bail out (exit 0) when the headless phase dies non-zero, or a killed session resurrects into an unguarded interactive window' }
+  # 无头阶段非零退出必须 exit 0（被 Stop-SessionProcess 杀掉的会话绝不能复活成无人守护的僵尸窗），
+  # 但「我方超时主动杀」是例外——那要落到交互阶段把控制权交还用户。两者都是非零退出，
+  # 只能靠超时 flag 分流；断言同时钉住「有退出码守卫」和「守卫带 flag 条件」，防止日后被简化成无条件复活。
+  if ($resumeGuardProbe -notmatch '(?m)headlessExit -ne 0.*exit 0') { throw 'two-phase launch must bail out (exit 0) when the headless phase dies non-zero, or a killed session resurrects into an unguarded interactive window' }
+  if ($resumeGuardProbe -notmatch '(?m)-not \$headlessTimedOut -and \$headlessExit -ne 0') { throw 'the bail-out guard must be gated on the timeout flag, or a timed-out headless phase can no longer hand control back to the interactive window' }
+  # 无头阶段必须可观测：心跳 + 超时兜底，否则卡死时窗口与守护器双双失明（2026-08-01 实测）。
+  if ($resumeGuardProbe -notmatch '\[无头阶段\] 已运行') { throw 'headless phase must emit a heartbeat, or a stuck -p phase is indistinguishable from a long-running one' }
+  if ($resumeGuardProbe -notmatch 'timeoutSec') { throw 'headless phase must carry a timeout watchdog' }
+  # 参数传递必须保持 `&` 原生调用：--append-system-prompt 传的是多行系统提示，
+  # 改成 Start-Process -ArgumentList 手拼命令行会把换行/空格拆成多个参数（已实测语法即崩）。
+  if ($resumeGuardProbe -match 'Start-Process\s+-FilePath') { throw 'headless phase must invoke claude via & (native call), not Start-Process -ArgumentList: the multi-line --append-system-prompt gets shredded' }
   $passed++
 
   # 杀会话按 pid 链（claude 进程树），绝不按窗口标题杀进程：Windows Terminal 单进程承载
@@ -1633,12 +1776,23 @@ if ($SelfTest) {
   if (Test-CanAdopt ([pscustomobject]@{ managed=$true; pid=123 })) { throw 'a managed session must not be adoptable (already guarded)' }
   if (Test-CanAdopt ([pscustomobject]@{ managed=$false; pid=0 })) { throw 'a session without a live pid must not be adoptable (no window to close)' }
   if (Test-CanAdopt $null) { throw 'a null session must not be adoptable' }
+  # busy 会话不可纳管（2026-08-01）：纳管重启式打断跑到一半的回合，Claude Code 的 --resume
+  # 会自动补「继续」让它接着跑，用户看到窗口里凭空多出一段对话。守护器无法抑制那句，只能不打断。
+  if (Test-CanAdopt ([pscustomobject]@{ managed=$false; pid=123 }) 'busy') { throw 'a busy external session must not be adoptable: adopting kills a mid-flight turn and --resume auto-injects a continue prompt' }
+  if (-not (Test-CanAdopt ([pscustomobject]@{ managed=$false; pid=123 }) 'idle')) { throw 'an idle external session must stay adoptable' }
+  if (-not (Test-CanAdopt ([pscustomobject]@{ managed=$false; pid=123 }) '')) { throw 'unknown status must not block adoption (agents call can fail transiently)' }
   $passed++
 
   # 关闭守卫：只对受管会话提供「关闭窗口」；外部窗口不代用户关。
   if (-not (Test-CanClose ([pscustomobject]@{ managed=$true }))) { throw 'a managed session window must be closable' }
   if (Test-CanClose ([pscustomobject]@{ managed=$false })) { throw 'external session windows must not be closed on the user behalf' }
   if (Test-CanClose $null) { throw 'a null session must not be closable' }
+  # graceSeconds 必须真的从 state 生效：此前硬编码 90，state 里的字段无任何读取点，
+  # 用户改了完全无效也无提示（其余三个同级参数 pollSeconds/stallMinutes/maxAttempts 都是读的）。
+  if ((Get-WatchDecision -IsLive $false -AutoResume $true -AbsentSeconds 45 -GraceSeconds 30) -ne 'Resume') { throw 'graceSeconds must be honoured: absent 45s with a 30s grace window should resume, not wait' }
+  if ((Get-WatchDecision -IsLive $false -AutoResume $true -AbsentSeconds 45 -GraceSeconds 120) -ne 'Grace') { throw 'graceSeconds must be honoured: absent 45s with a 120s grace window must stay in grace' }
+  if ((Get-WatchDecision -IsLive $false -AutoResume $true -AbsentSeconds 100) -ne 'Resume') { throw 'default grace window (90s) must be unchanged when the parameter is omitted' }
+  $passed++
   $passed++
 
   # 卡住告警去重闸门：SuspectedStuck 每 5 秒复判一次，无闸门会刷屏；但也不能「提一次就永不再提」。

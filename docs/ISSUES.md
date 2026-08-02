@@ -6,7 +6,115 @@
 
 ## 未关闭
 
-### #11 渠道故障（502/503）检测与自动恢复 · 已实现，待现场验证
+> 以下三条均为 2026-08-01 那批修复的遗留，**用户决定按实际遇到再修**，不主动动手。每条都写清了「怎么确认真的碰上了」，遇到时照做即可。
+
+### #20 `Dry Run` 守护进程残留未排查（低，但后果重）· 待用户遇到
+
+**现象**：生产 `watchdog.log` 里有 3 行 `Dry Run：会话 … 已满足恢复条件，但未启动 Claude`（2026-07-31 13:59:26 一条、18:35:28 两条）。
+
+**已知**：`-DryRun` 只由脚本参数经两处 `Invoke-WatchCycle -WhatIfOnly` 生效，`.cmd`/`.vbs`/`tests`/`docs` 全无传参处，故判断为手工运行残留而非固定入口误配。
+
+**风险**：若真有一个 `-Watch -DryRun` 的守护进程常驻，它只记日志、**永不真正恢复**——守护完全失效却看不出来（日志照常滚动）。
+
+**怎么确认碰上了**：发现会话崩溃后没被恢复、但日志里有 `Dry Run` 字样。查现存 watcher 的命令行：
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+  Where-Object { $_.CommandLine -match 'ClaudeWatchdog' } |
+  Select-Object ProcessId, CommandLine
+```
+
+**修复方向（若确认）**：`WhatIfOnly` 时给日志打醒目前缀、面板显示演练态；另外 `Write-WatchState`（`Invoke-WatchCycle` 末尾）在 DryRun 下也无条件落盘，演练会改写真实 state、DryRun 分支还会递增 `channelRetryAttempts` 烧掉真实退避预算——一并处理。
+
+### #21 端到端暂停验收未跑（低）· 待用户遇到
+
+#13 的协议层与端到端 Hook 测试已覆盖（`tests/ManagedStopHook.Tests.ps1` 的 paused/orphan 两条），但真实窗口的完整闭环没跑过。
+
+**怎么验**：起一个受管会话跑任务 → 面板右键「关闭窗口」→ 若该 claude 进程仍活着，看它后续回合**是否还出现**「第 N 次续行」日志。正常应为：不再出现，且 Hook 日志有「已暂停守护，放行本回合」。
+
+**若发现仍在续行**：说明 #13 的修复在真实链路上没生效（协议层已验通过，优先查 manifest 的 `managed` 字段是否真的被 `Invoke-CloseManaged` 写成了 `false`）。
+
+### #22 `iterations`/`startedAt` 连带归零，20 次/2h 双闸门实际约束力弱于文档（中）· 待裁决
+
+**现象**：`Invoke-ManagedPromptStart`（`UserPromptSubmit` 触发）同时重置 `iterations`、`emptyTurns` **和 `startedAt`**。交互会话里用户只要偶尔说一句话，两道上限就被一起清零、永远咬合不上。日志表现为同一 sessionId 的续行计数反复「1,2,3,4 → 又回到 1」（2026-07-31 21:13–21:22 实录）。
+
+**这不是 bug，是有意设计**：翻 phase 是为了让「新任务首回合就崩溃」能被恢复（见 CLAUDE.md「状态字段必须全量补全」一节与本文件 #9）。问题在于 `startedAt` 跟着归零属于**顺带的副作用**，使得设计承诺的「单任务 20 次 / 2 小时封顶」在交互场景下形同虚设——文档没有反映这一点。
+
+**两个选项，待用户裁决**：
+1. 接受现状，改文档措辞（把上限描述为「单次连续无人干预时段内」而非「单任务」）；
+2. 让 `startedAt` 不跟着 `iterations` 归零，只在 phase 真正转终态时重置——2 小时闸门恢复原意，但长交互会话可能在中途被判超时。
+
+**怎么确认碰上了**：一个长交互会话跑了远超 2 小时、续行次数也远超 20 次却从未触发上限提示。
+
+---
+
+## 已关闭
+
+### #13 Stop Hook 完全无视「暂停」，用户点了停止仍被逼续行（高）· 已修
+
+**现象（2026-08-01 实测坐实）**：`managed=false`（用户经面板「关闭窗口」暂停守护时写入）的会话，Stop Hook 仍返回 `decision:block` 把它打回去续行，并把 manifest 的 `phase` 从 `working` 改写成 `continuing`、`iterations` 递增。暂停对「不复活」有效，对「不逼续行」完全无效。
+
+**复现证据**：造 `managed=false` 的 manifest + 「最后一轮未完成」的转写喂给 `ManagedStopHook.ps1`：
+- 修复前：`{"decision":"block","reason":"原任务尚未标记完成…","systemMessage":"守护续行 1/20"}`，manifest 变成 `phase=continuing, iterations=1`
+- 修复后：无输出（放行），manifest 三个字段原样保留
+
+**根因**：`ManagedStopHook.ps1` 全文只有两处出现 `managed`（路径变量、新建默认值），`Invoke-ManagedStopHook` **从不读 `manifest.managed`**。判决只看完成标记 / 20 次 / 2 小时。暂停是主循环侧用 `managed=false` 表达的（`Invoke-CloseManaged` 写入，主循环读作「已暂停」）——两层对同一个开关的理解不一致：主循环认，Hook 不认。
+
+**实害路径**：与 #14 叠加。关闭只杀旧 pid，若新窗口已拉起则杀不掉，那个活着的会话 Hook 仍挂着 → 用户以为停了，它还在自己跑。
+
+**修复**：`Get-ManagedHookDecision` 增 `IsManaged`，暂停闸门排在所有判决之前，返回 `allow`/`phase=paused` 且原样透传计数器（暂停态不消耗续行预算）；`Invoke-ManagedStopHook` 与 `Invoke-ManagedPromptStart` 均在暂停时直接返回、不落盘。
+
+### #14 manifest 缺失时 Hook 自认受管，并凭空造出状态文件（中）· 已修
+
+**现象**：`Read-ManagedState` 在 manifest 不存在时默认 `managed=$true`，于是 Hook 对任何没有 manifest 的会话都照常 block，并写出一份 `managed=true` 的新 manifest。
+
+**复现证据**：不预写 manifest 直接喂 Hook → 返回 `decision:block`，且 `managed-state/<sid>.json` 被凭空创建，内容 `"managed": true`。
+
+**根因与影响面**：manifest 可能被 `Invoke-CloseManaged` 或 `tests/e2e-cleanup.ps1`（第 53 行无过滤清空整个 `managed-state/`）删掉。生产路径上受管会话的 manifest 一律由 `Start-ManagedClaude` / `Invoke-AdoptExternal` 在开窗**之前**写好，从不依赖这个默认值——所以默认值取 `$true` 只有坏处。
+
+**修复**：缺失分支默认改 `$false`（保守放行）。集成测试同步改为显式预写 manifest，与生产「先写 manifest 再开窗」一致，不再依赖那个不安全的默认值。
+
+### #15 无头阶段（-p）卡死时两层守护同时失明（高）· 已修
+
+**现象**：恢复 / 渠道重开的无头 `-p` 阶段卡住时，窗口只印开头一行「守护任务执行中（无头阶段）」后再无输出，守护器日志也一片祥和。
+
+**复现证据（2026-08-01 实跑两次探针）**：`claude agents --json` 对 `-p` 会话返回的键集恒为 `cwd/kind/name/pid/sessionId/startedAt`——**没有 `status` 字段**，且 `kind` 还错报成 `interactive`，无法据此区分。
+
+**根因**：`$ClaudeStatus` 因此为空串，`Get-WatchDecision` 里 `busy` / `SuspectedStuck` 两条判据全不命中，直落 `Waiting`「等待输入」，零动作。子窗口那边是裸同步调用，没有任何超时。
+
+**修复**：新决策 `HeadlessStuck`（判据放最前，无头阶段本就不该「等待输入」）；主循环靠**原始 status 属性是否存在**识别无头态（`Get-OptionalProperty` 会把缺失兜成 `'unknown'`，与真·未知混淆，不可用）；子命令加心跳（每分钟）+ 超时（30 分钟）。
+
+**实现约束（改动前必读）**：心跳与超时必须放后台 runspace，主线程**保留 `&` 原生调用**——`--append-system-prompt` 传的是多行系统提示，改成 `Start-Process -ArgumentList` 手拼命令行会把换行/空格拆成多个参数（已实测生成脚本语法即崩）。超时杀与「被 `Stop-SessionProcess` 外部杀」都是非零退出但处置相反，靠超时 flag 分流：前者落到交互阶段交还控制权，后者 `exit 0` 防复活成僵尸窗。
+
+### #16 外部会话进渠道故障重试，白烧预算后钉死 NeedsUser（中）· 已修
+
+**现象**：外部（未受管）会话尾部有 API 报错时也被判 `ChannelError` 进入退避重试，而自愈动作 `Restart-ChannelErrorSession` 首行就要求受管、必抛「不是受管会话」。3 次预算白烧完后会话被永久钉在 `NeedsUser`。
+
+**复现证据（2026-07-31 watchdog.log）**：外部会话 lks-88 于 20:33:33 / 20:36:38 / 20:43:40 连报三次「自动续跑失败：不是受管会话」，20:43:47 转 NeedsUser；state 里 `channelRetryAttempts=3`。
+
+**修复**：`Get-WatchDecision` 增 `IsManaged`，`ChannelError` 要求受管；外部会话一并跳过 `Get-TranscriptTailError` 扫描（既然进不了该分支，每 5 秒读一次尾部纯属白读盘——受管转写实测可达 1.4 MB+）。
+
+### #17 纳管 busy 会话导致源会话「莫名多出一段对话」（中）· 已修
+
+**现象**：把正在运行的会话纳入管理后，源会话窗口里凭空出现大段文字。
+
+**根因（2026-08-01 定位）**：那些文字**不是守护器写的**——全仓库 grep 无 `Continue from where you left off.`。纳管是重启式的，杀掉跑到一半的会话后 `--resume` 会对「被打断的回合」自动补一句继续指令让它接着跑，随后受管 Stop Hook 接力刷「原任务尚未标记完成…」。实测：lks-88 纳管于 20:45:48、转写 20:45:51 即出现该句（`isMeta=true`）；lks-33 同型（2026-07-29 16:40:56 → 08:40:59Z）。
+
+**修复**：守护器无法抑制那句注入，唯一解是不打断（用户裁决：忙就拦下，不留旁路）。`Test-CanAdopt` 增 `ClaudeStatus` 参数，`busy` 一律拒绝（空状态不拦——agents 调用可能因 npm 自更新短暂失败，不能因此堵死纳管）；`Invoke-AdoptExternal` 杀进程前实时重扫 agents 取状态，不信可能已陈旧的 `lastStatus`；面板对 busy 行置灰并说明原因。确认框文案同步改为如实描述——旧文案说「未保存的工作可能丢失」与实测不符，真正的代价是被打断的回合会被自动接续。
+
+### #18 graceSeconds 是死配置 / 恢复途中关闭会造出僵尸窗（低+中）· 已修
+
+**graceSeconds**：state 里该字段从无任何读取点，真值硬编码在 `Get-WatchDecision` 的 `-lt 90`。同级的 `pollSeconds` / `stallMinutes` / `maxAttempts` 都是读 state 的，只有它不是——用户改了完全无效且无提示。已参数化并从 state 传入（缺失回落 90），实测设 30 时 45 秒即恢复、设 300 时 200 秒仍等待。
+
+**恢复途中关闭**：`Start-ManagedConsole` 用 `WScript.Shell.Run` 拿不到新窗口 PID，恢复途中 state 里的 pid 仍是已死的旧进程。此时关闭只会把 manifest 置 `managed=false` 停掉守护，而刚拉起的新窗口既杀不掉、又从此无人守护。实测：2026-07-31 20:14:20 恢复第 2 次 → 20:14:32 关闭同会话报「未找到对应会话进程」。已加守卫：`lastDecision` 为 `Grace`/`Resume` 时拒绝关闭并说明等待条件。
+
+### #19 SelfTest 污染生产日志（低）· 已修
+
+`-SelfTest` 的假会话（`dead-complete` / `dead-needsuser`）经 `Remove-DeadManagedSessions` 会走 `Write-WatchLog`，每跑一次往生产 `watchdog.log` 追加两行假记录（已积累 54 行）。排查真故障时这些假行与真实记录混在一起，是本轮几个 bug 难以定位的噪音来源之一。已把 SelfTest 期间的 `$script:LogPath` 重定向到临时文件（实测运行前后生产日志行数不变）。历史 54 行保留不动。
+
+---
+
+### #11 渠道故障（502/503）检测与自动恢复 · 已实现，已现场验证
 
 **现象（2026-07-31 实测坐实）**：受管会话累计 43 次 `isApiErrorMessage:true`，其中仅 6 次在 ±90 秒内有 Hook 日志且都是巧合撞上相邻回合；2026-07-30 那 10 次 502/503 的 Hook 日志一条没有。**API 错误终止回合时 Claude Code 不触发 Stop Hook**，`ManagedStopHook.ps1` 的 `emptyTurns` 空回合检测在这条路径上根本不会被执行到。主循环那边，报错后进程仍活着、status 转 idle → 误判成「等待输入」，两层守护同时失明。
 
@@ -16,12 +124,13 @@
 
 **调试陷阱（已修）**：退避计时最初以「上次重试时刻」为基准，首轮该字段永远为空 → 永远停在 wait 一次都不重试。基准必须是「首次检出故障时刻」`channelErrorSince`。`-SelfTest` 有 40 分钟时序回归断言守。
 
-**遗留待现场验证**：
-- 真实故障时确认 `watchdog.log` 出现「已自动重开会话续跑（第 N/3 次）」。
+**现场验证结论（2026-07-31 实盘）**：
+- 受管会话 lks-f0 20:37:41 检出 `Upstream5xx` → 20:38:44「已自动重开会话续跑（第 1/3 次）」→ 20:38:52「已走出渠道故障（历时 9 秒，自动重开 1 次）」。自愈链路完整跑通。
+- 同一批日志暴露 #16：外部会话不该进这条重试路径（已修）。
+
+**仍未解决**：
 - `Get-ChannelDiagnosis` 只能给配置开关（本地代理/failover/CCS 进程存活），**拿不到真实熔断状态**——本机未装 `sqlite3.exe`，WinPS 5.1 无内置 SQLite 驱动。要拿到需装 sqlite3（用户未确认，属系统级变更）。
 - 面板不展示 `ChannelError`（避开按钮三处联动红线，仅经 `Get-StateLabel` 显示「渠道故障」文字）。
-
----
 
 ---
 
