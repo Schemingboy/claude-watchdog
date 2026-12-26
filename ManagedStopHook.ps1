@@ -37,8 +37,17 @@ function Get-ManagedHookDecision {
     [int]$EmptyTurns = 0,
     [bool]$IsApiError = $false,
     [int]$MaxEmptyTurns = 2,
-    [string]$ErrorText = ''
+    [string]$ErrorText = '',
+    [bool]$IsManaged = $true
   )
+
+  # 暂停闸门必须排在所有判决之前：`managed=$false` 是用户通过面板「关闭窗口」/暂停下达的
+  # 明确指令（Invoke-CloseManaged 写入），主循环认它（不再复活），Hook 也必须认（不再逼续行）。
+  # 2026-08-01 实测：闸门缺失时，已暂停会话仍被 block 回去续行，phase 还被改写成 continuing——
+  # 「停止」这个最基本的用户控制被系统单方面忽略。计数器一并不动：暂停态不该消耗续行预算。
+  if (-not $IsManaged) {
+    return [pscustomobject]@{ action='allow'; phase='paused'; reason='会话已暂停守护，放行本回合'; nextIterations=$Iterations; nextEmptyTurns=$EmptyTurns }
+  }
 
   $hasOutput = (-not $IsApiError) -and (-not [string]::IsNullOrWhiteSpace($Text))
   if ($hasOutput -and $Text -match '<watchdog-complete\s*/\s*>') {
@@ -126,10 +135,15 @@ function Read-ManagedState {
   if (Test-Path -LiteralPath $path) {
     $state = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
   } else {
-    $state = [pscustomobject]@{ sessionId=$SessionId; managed=$true; iterations=0; emptyTurns=0; startedAt=(Get-Date).ToString('o'); phase='idle'; reason=''; updatedAt=(Get-Date).ToString('o') }
+    # manifest 不存在 ⇒ 保守认定「不受管」。受管会话的 manifest 一律由 Start-ManagedClaude /
+    # Invoke-AdoptExternal 在启动前写好（含 managed=true），不依赖这里的默认值；反过来，
+    # manifest 可能被 Invoke-CloseManaged 或 tests/e2e-cleanup.ps1（无过滤清空 managed-state/）删掉。
+    # 旧默认 $true 会让 Hook 在 manifest 缺失时自认受管、照常 block，并凭空写出一份
+    # managed=true 的状态文件（2026-08-01 实测复现）——等于把一个没人守护的会话锁进续行循环。
+    $state = [pscustomobject]@{ sessionId=$SessionId; managed=$false; iterations=0; emptyTurns=0; startedAt=(Get-Date).ToString('o'); phase='idle'; reason=''; updatedAt=(Get-Date).ToString('o') }
   }
   foreach ($property in @(
-    @{Name='iterations';Value=0}, @{Name='emptyTurns';Value=0}, @{Name='startedAt';Value=(Get-Date).ToString('o')},
+    @{Name='managed';Value=$true}, @{Name='iterations';Value=0}, @{Name='emptyTurns';Value=0}, @{Name='startedAt';Value=(Get-Date).ToString('o')},
     @{Name='phase';Value='idle'}, @{Name='reason';Value=''}, @{Name='updatedAt';Value=(Get-Date).ToString('o')}
   )) {
     if ($null -eq $state.PSObject.Properties[$property.Name]) { $state | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value }
@@ -179,6 +193,9 @@ function Invoke-ManagedPromptStart {
   $sessionId = [string]$HookInput.session_id
   if ([string]::IsNullOrWhiteSpace($sessionId)) { throw 'PromptStart input lacks session_id.' }
   $state = Read-ManagedState $sessionId
+  # 暂停会话（含 manifest 已被删除的情形）不翻 phase、不落盘：否则会把一份已删除的状态文件
+  # 凭空写回来。翻 phase 的必要性（见 CLAUDE.md 坑 #8）只针对受管会话，这里跳过不影响它。
+  if ($null -ne $state.PSObject.Properties['managed'] -and -not [bool]$state.managed) { return $null }
   $state.phase = 'working'
   $state.reason = ''
   $state.iterations = 0
@@ -196,13 +213,24 @@ function Invoke-ManagedStopHook {
   if ([string]::IsNullOrWhiteSpace($sessionId) -or [string]::IsNullOrWhiteSpace($transcriptPath)) { throw 'Stop Hook input lacks session_id or transcript_path.' }
 
   $state = Read-ManagedState $sessionId
+
+  # 暂停会话直接放行并原样退出：不动计数器、不改 phase、不落盘。
+  # 落盘也要跳过——否则 Read-ManagedState 的字段兜底会把 manifest 重写一遍，
+  # 在「manifest 已被删除」这条路径上等于凭空造出一份状态文件（2026-08-01 实测见过）。
+  $isManaged = $true
+  if ($null -ne $state.PSObject.Properties['managed']) { $isManaged = [bool]$state.managed }
+  if (-not $isManaged) {
+    Write-HookLog "$sessionId 已暂停守护，放行本回合（不续行、不计数）。"
+    return $null
+  }
+
   if ([string]$state.phase -in @('complete','needs_user','idle')) {
     $state.iterations = 0
     $state.emptyTurns = 0
     $state.startedAt = (Get-Date).ToString('o')
   }
   $outcome = Get-LastAssistantOutcome $transcriptPath
-  $decision = Get-ManagedHookDecision -Text ([string]$outcome.text) -Iterations ([int]$state.iterations) -StartedAt ([datetime]::Parse([string]$state.startedAt)) -EmptyTurns ([int]$state.emptyTurns) -IsApiError ([bool]$outcome.isApiError) -ErrorText ([string]$outcome.errorText)
+  $decision = Get-ManagedHookDecision -Text ([string]$outcome.text) -Iterations ([int]$state.iterations) -StartedAt ([datetime]::Parse([string]$state.startedAt)) -EmptyTurns ([int]$state.emptyTurns) -IsApiError ([bool]$outcome.isApiError) -ErrorText ([string]$outcome.errorText) -IsManaged $isManaged
   $state.iterations = [int]$decision.nextIterations
   $state.emptyTurns = [int]$decision.nextEmptyTurns
   $state.phase = [string]$decision.phase

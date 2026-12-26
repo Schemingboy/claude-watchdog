@@ -768,8 +768,12 @@ $grid.Add_MouseDown({
     return
   }
   # 外部会话→可「加入受管」；受管会话→可「关闭窗口」；聚焦对受管有效。
+  # busy 的外部会话置灰：纳管是重启式的，打断跑到一半的回合会让 Claude Code 在 --resume 后
+  # 自动补「继续」接着跑，用户看到的就是窗口里凭空多出一段对话（引擎侧也有同样守卫兜底）。
   $menuFocus.Enabled = [bool]$session.managed
-  $menuAdopt.Enabled = -not [bool]$session.managed
+  $isBusy = ([string]$session.status) -eq 'busy'
+  $menuAdopt.Enabled = (-not [bool]$session.managed) -and (-not $isBusy)
+  $menuAdopt.Text = if ($isBusy -and -not [bool]$session.managed) { '加入受管（该会话正在运行，请等它空闲）' } else { '加入受管' }
   $menuClose.Enabled = [bool]$session.managed
 })
 $grid.ContextMenuStrip = $rowMenu
@@ -779,8 +783,17 @@ $menuFocus.Add_Click({ Focus-SessionWindow $script:MenuSession })
 $menuAdopt.Add_Click({
   $session = $script:MenuSession
   if ($null -eq $session -or [bool]$session.managed) { return }
+  if (([string]$session.status) -eq 'busy') {
+    [void][System.Windows.Forms.MessageBox]::Show(
+      "「$($session.name)」正在运行中，暂不能纳管。`n`n纳管是重启式的：会打断它当前的回合，而恢复后 Claude Code 会自动补一句「继续」让它接着跑，你会看到窗口里凭空多出一段对话。`n`n请等它空闲（Claude 列显示 idle / 状态为「等待输入」）后再纳管。",
+      '加入受管', 'OK', 'Information')
+    return
+  }
+  # 文案如实描述后果：真正的代价不是「工作丢失」，而是被打断的回合会被自动接续
+  # （Claude Code 的 --resume 行为，守护器无法抑制）。旧文案说「未保存的工作可能丢失」
+  # 与实测不符，会让用户对纳管后窗口里多出的那段对话毫无预期。
   $confirm = [System.Windows.Forms.MessageBox]::Show(
-    "将「$($session.name)」纳入守护：会先关闭它当前的窗口，再用同一会话重新打开一个受守护的窗口（未完成不停、崩溃自动续跑）。`n`n注意：关闭会中断该会话当前正在运行的操作，未保存的工作可能丢失。`n`n继续？",
+    "将「$($session.name)」纳入守护：会先关闭它当前的窗口，再用同一会话重新打开一个受守护的窗口（未完成不停、崩溃自动续跑）。`n`n会话上下文完整保留。`n`n继续？",
     '加入受管', 'YesNo', 'Warning')
   if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
   $id = [string]$session.sessionId
